@@ -75,11 +75,19 @@ export function cleanPasted(input) {
   // 被引号 / 尖括号 / 中文书名号包住
   s = s.replace(LEAD_WRAP, '').replace(TRAIL_WRAP, '')
 
-  // 链接后面常跟着一句"这个模型怎么样" —— 只有确实是个链接时才截，
-  // 否则会把 D:\模型\xxx.gguf 这种中文路径截断
+  // 链接后面常跟着一句"这个模型怎么样"，需要截掉。
+  // 但中文也可能**合法地出现在链接路径里**（HF 上「中文模型-Q4_K_M.gguf」很常见），
+  // 不能见中文就截 —— 以前那样会把整个文件名连同 .gguf 一起切掉，判成仓库。
+  // 规则：URL 里不会有空格，所以第一个空格就是 URL 的右边界；没有空格时，
+  // 只截到最后一个 .gguf 为止（说明文字只可能跟在扩展名后面）。其余情况原样保留。
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
-    const cjk = s.search(/[\u4e00-\u9fff]/)
-    if (cjk > 8) s = s.slice(0, cjk)
+    const sp = s.search(/\s/)
+    if (sp > 0) {
+      s = s.slice(0, sp)
+    } else {
+      const gguf = s.toLowerCase().lastIndexOf('.gguf')
+      if (gguf > 0) s = s.slice(0, gguf + 5)
+    }
   }
 
   // 上一轮去尾部引号发生在截中文之前，`"https://…c.gguf" 这个模型行吗`
@@ -133,7 +141,12 @@ export function parseHfInput(input) {
   }
   if (!HF_HOSTS.has(host)) return null
 
-  const parts = u.pathname.split('/').filter(Boolean)
+  // URL 会把路径里的中文编码成 %E4%B8%AD…，这里解回来：
+  // 报告、JSON、日志里显示中文文件名才可读；真正 fetch 时浏览器/Node 会重新编码。
+  // decodeURIComponent 对已编码的 %2F 等会还原成 /，但 HF 路径里不会出现这种字符，安全。
+  const parts = u.pathname.split('/').filter(Boolean).map((seg) => {
+    try { return decodeURIComponent(seg) } catch { return seg }
+  })
   if (parts[0] === 'models') parts.shift()   // 有人会贴 /models/owner/repo
   if (!parts.length) return { kind: 'invalid', reason: t('in.noRepo') }
 
@@ -186,7 +199,10 @@ export function stripControl(s) {
   return String(s ?? '')
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')                 // CSI：颜色、清屏、光标
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')  // OSC：窗口标题、超链接
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
+    // 其余控制字符 + Unicode 双向控制符（U+202A–E、U+2066–9）+ 零宽连接符。
+    // 双向符能把「模型\u202Eexe.gguf」显示成「模型gguf.exe」，是经典的
+    // 文件名视觉欺骗，必须在输出/日志前剥掉，否则报告里的名字会被伪装。
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\ufeff]/g, '')
 }
 
 // ───────────────────────────── 命令行参数 ─────────────────────────────
@@ -194,7 +210,16 @@ export function stripControl(s) {
 export const KV_TYPES = new Set(['f16', 'q8_0', 'q4_0', 'k8v16'])
 
 /** 只有这几个选项带值，其余（--json / --no-color）是开关 */
-export const VALUE_FLAGS = new Set(['--kv', '--vram', '--gpu', '--repo', '--mirror', '--lang', '--mmproj', '--budget'])
+export const VALUE_FLAGS = new Set(['--kv', '--vram', '--gpu', '--repo', '--mirror', '--lang', '--mmproj', '--budget', '--parallel'])
+
+/**
+ * 并发槽位的取值上限。
+ *
+ * llama.cpp 的 `-np` 支持更大，但体检是给「本地 agent / 小团队」用的：
+ * 超过 8 槽在消费级卡上几乎必然把每槽上下文压到阈值以下，给再多也是无效信息。
+ * 超过这个数直接报错，而不是静默截断 —— 截断会让报告和用户参数对不上。
+ */
+export const MAX_PARALLEL = 8
 
 /** 预算口径：auto = 按当前空闲显存；static = 按物理容量（不看当前占用） */
 export const BUDGET_MODES = new Set(['auto', 'static'])
@@ -310,5 +335,24 @@ export function parseOptions(argv) {
     else budget = v.toLowerCase()
   }
 
-  return { kvType, manualVram, gpuIndex, repo, mirror, mmproj, budget, problems }
+  /**
+   * 并发槽位（llama.cpp 的 `-np`）。
+   *
+   * 语义要分清：`-c` 是**总**上下文，`-np N` 只是把它按槽切分，**显存占用不变**，
+   * 变的是每个请求能拿到的窗口。8 GB 卡上 `-c 32768 -np 4` 不是「4 个 32K」，
+   * 而是「4 个 8K」—— 这正是「体检说上下文够、真开多槽 agent 却截断」的根因。
+   * 默认 1（不切分），与不加这个参数时的行为完全一致。
+   */
+  const parIdx = argv.indexOf('--parallel')
+  let parallel = 1
+  if (parIdx >= 0) {
+    const raw = argv[parIdx + 1]
+    const n = Number(raw)
+    if (!raw || raw.startsWith('--')) problems.push(t('in.p.parallelNeeds'))
+    else if (!Number.isInteger(n) || n < 1) problems.push(t('in.p.parallelBad', { v: raw }))
+    else if (n > MAX_PARALLEL) problems.push(t('in.p.parallelHuge', { n, max: MAX_PARALLEL }))
+    else parallel = n
+  }
+
+  return { kvType, manualVram, gpuIndex, repo, mirror, mmproj, budget, parallel, problems }
 }

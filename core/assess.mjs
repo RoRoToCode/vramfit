@@ -245,6 +245,37 @@ export function analyzeTemplate(tpl) {
  * @returns {null|{experts:number, used:number|null, ratio:number|null, activeParamsB:number|null,
  *   activeBytes:number, corrected:boolean, source:string|null}}
  */
+/**
+ * 把 MoE 权重拆成「FFN 专家」和「非 FFN」两段，只对 FFN 按激活比例压缩。
+ *
+ * 为什么值得多做这一步：原来用「全权重 × (激活专家数/专家数)」，等于把 attention、
+ * embedding、norm、lm_head 也一起按专家比例压掉了 —— 这些每 token 都要完整读一遍。
+ * 专家越多压缩比越极端（256 个专家的 DeepSeek，8/256），速度被抬得越高。
+ *
+ * 只在字段真的齐全时才算：缺 expert_feed_forward_length / embedding_length / 参数量
+ * 就返回 null，由调用方退回比例法。这条路径不会凭空改变老文件的结论。
+ *
+ * @returns {null|{ffnBytes:number, nonFfnBytes:number}}
+ */
+function ffnSplitBytes(meta, weightsBytes, experts, used) {
+  // 注意字段名是 embdLength（gguf.mjs 的返回形状），不是 embeddingLength —— kvBytes 也用它
+  const d = meta?.embdLength
+  const f = meta?.expertFeedForwardLength
+  const layers = (meta?.blockCount ?? 0) - (meta?.nextnLayers ?? 0)
+  const paramCount = paramCountOf(meta?.file, meta?.paramCount)
+  if (!(d > 0) || !(f > 0) || !(layers > 0)) return null
+  if (!(experts > 1) || !(used >= 1) || used >= experts) return null
+  if (!Number.isFinite(paramCount) || paramCount <= 0 || !(weightsBytes > 0)) return null
+
+  // SwiGLU 三个矩阵（gate / up / down），每个 d×f。主流 MoE 都是这套；
+  // 若某架构不是，算出的 FFN 会偏大，下面「非 FFN 不足 2%」的检查会把它挡回比例法。
+  const ffnParams = layers * experts * 3 * d * f
+  // 参数 → 字节按文件实际平均位宽换算，不查量化表（新量化格式也能算）。
+  const ffnBytes = ffnParams * ((weightsBytes * 8) / paramCount) / 8
+  if (!(ffnBytes > 0) || ffnBytes >= weightsBytes * 0.98) return null
+  return { ffnBytes, nonFfnBytes: weightsBytes - ffnBytes }
+}
+
 export function moeInfo(meta, weightsBytes) {
   const experts = Number.isFinite(meta?.expertCount) && meta.expertCount > 1 ? meta.expertCount : null
   if (!experts) return null
@@ -272,14 +303,30 @@ export function moeInfo(meta, weightsBytes) {
   const ratio = used !== null && used >= 1 && used < experts
     ? used / experts
     : (nameRatio !== null && nameRatio > 0 && nameRatio < 1 ? nameRatio : null)
+
+  // 有确切的激活专家数才做 FFN / 非 FFN 拆分；只有文件名比例时不拆，
+  // 因为拆分需要「每 token 激活几个专家」这个整数，从比例反推会先取整再放大误差。
+  const split = used !== null && used >= 1 && used < experts
+    ? ffnSplitBytes(meta, weightsBytes, experts, used)
+    : null
+
   return {
     experts,
     used,
     ratio,
     activeParamsB: nameActiveB,
-    activeBytes: ratio ? weightsBytes * ratio : weightsBytes,
+    /**
+     * 每 token 真正要从显存读的字节数：有拆分时「非 FFN 全额 + FFN × 激活比」，
+     * 否则退回「全权重 × 专家比」。
+     * ratio 只是专家比例；算速度必须用这个字段，不能拿 weightsBytes × ratio 自己乘。
+     */
+    activeBytes: split
+      ? split.nonFfnBytes + split.ffnBytes * (used / experts)
+      : (ratio ? weightsBytes * ratio : weightsBytes),
     corrected: ratio !== null,
-    source
+    source,
+    /** 速度口径来源：'ffn-split'（字段齐全）/ 'ratio'（老口径）/ null（未修正） */
+    method: split ? 'ffn-split' : (ratio !== null ? 'ratio' : null)
   }
 }
 
@@ -319,9 +366,12 @@ export function assess(meta, hw, opts = {}) {
   const limit = ceiling.limit
 
   const base = [4096, 8192, 16384, 32768, 65536, 131072]
-  // 原生上下文是硬边界：超过它必须靠 RoPE 外推，短文本看不出问题、长任务会崩。
-  // 原生值本身就作为一档列出来（小模型可能只有 2K，低于最低测试档）
-  const native = meta.contextLength ?? 131072
+  // 检索模型没声明 context_length 时，绝不拿 131072 兜底 —— 实测 bge-m3 因此被推荐 32K，
+  // 而它原生只有 8K。这种情况下保留各档显存事实，但不给「该开多大」的建议：
+  // ctxUnknown=true，启动参数不给 -c，报告明说「按模型文档设置」，不猜数字。
+  const isRetrieval = meta.modelKind === 'embedding' || meta.modelKind === 'reranker'
+  const ctxUnknown = isRetrieval && !meta.contextLength
+  const native = meta.contextLength ?? (ctxUnknown ? null : 131072)
   const tiers = meta.contextLength && !base.includes(meta.contextLength)
     ? [...base, meta.contextLength].sort((a, b) => a - b)
     : base
@@ -336,12 +386,26 @@ export function assess(meta, hw, opts = {}) {
       need,
       fits: need <= limit,
       tight: need > limit * TUNING.tightRatio && need <= limit,
-      beyondNative: ctx > native
+      // native 为 null 时「ctx > null」会被 JS 转成 ctx > 0 而全判 true，必须显式判空
+      beyondNative: native !== null && ctx > native
     }
   })
 
   const fitting = rows.filter((r) => r.fits && !r.beyondNative)
+  // best = 显存事实：装得下的最大档。它参与速度折减、MoE 合计需求等口径判断，语义保持不变。
   const best = fitting.length ? fitting[fitting.length - 1] : null
+  /**
+   * sweet = 体验推荐档：「该开多大」，而不只是「最多能开多大」。
+   *
+   * 为什么不直接改 best：8 GB 卡上 9B Q4 的最大可装档占预算 91.8%（tight），
+   * WDDM 在这个区间会悄悄换页、速度断崖；主程序实测 24 tok/s 理论值只有 13。
+   * 但 best 同时是速度折减与 MoE 合计的输入，把「贴边档」塞进那条链会连带改掉
+   * 一堆本来正确的口径。所以另立 sweet：优先取最大的非贴边档；实在没有（所有
+   * 可装档都贴边）才退到最小档，并用 sweetTight 明确告诉消费方「这台机器吃紧」。
+   */
+  const roomy = fitting.filter((r) => !r.tight)
+  const sweet = roomy.length ? roomy[roomy.length - 1] : (fitting.length ? fitting[0] : null)
+  const sweetTight = Boolean(sweet && sweet.tight)
 
   // 权重本身就超安全上限时，连最小上下文的对话都别想
   const weightsFit = weights + overhead + extra <= limit
@@ -418,17 +482,19 @@ export function assess(meta, hw, opts = {}) {
     speed.bitsPerWeight = bitsPerWeight
   }
 
-  // 按建议上下文折减：解码每步除了读权重，还要把整段 KV cache 读一遍。
+  // 按推荐档（sweet）折减，不是显存上限档（best）：报告里的「建议上下文」和
+  //「这个上下文下约多少 tok/s」必须是同一个档，否则用户拿 A 档的速度去开 B 档。
+  // 解码每步除了读权重，还要把整段 KV cache 读一遍。
   // 带宽和利用率不变时速度 ∝ 1/(权重 + KV)，所以 折减值 = 峰值 × 权重/(权重 + KV)。
   // 这仍然不是实测，只是把「不计上下文」这条假设的代价算出来，
   // 让用户能解释「为什么体检写 54、主界面只有 38」。
   if (speed) {
     const peak = speed.onVram ?? speed.onRam
-    const kv = best?.kv
-    if (Number.isFinite(peak) && peak > 0 && Number.isFinite(kv) && kv > 0 && best) {
+    const kv = sweet?.kv
+    if (Number.isFinite(peak) && peak > 0 && Number.isFinite(kv) && kv > 0 && sweet) {
       // 分子用激活权重：MoE 解码每步读的是激活专家 + KV，不是全权重
       speed.atCtx = peak * (speedWeights / (speedWeights + kv))
-      speed.atCtxTokens = best.ctx
+      speed.atCtxTokens = sweet.ctx
     } else {
       speed.atCtx = null
       speed.atCtxTokens = null
@@ -437,10 +503,52 @@ export function assess(meta, hw, opts = {}) {
     speed.basisBytes = speedWeights
   }
 
+  /**
+   * 并发槽位（llama.cpp 的 `-np`）。
+   *
+   * 必须先说清语义：`-c` 是总上下文，`-np N` 只是把它**切**成 N 份，
+   * 显存占用不变（KV 总量仍按总 ctx 算），变的是每个请求能拿到的窗口。
+   * 所以这里绝不重算 KV / need / 速度 —— 只回答三件事：
+   *   1. 按建议上下文开 N 槽，每槽还剩多少；
+   *   2. 够不够 agent 用（对齐主程序 MIN_AGENT_SLOT_TOKENS = 12K）；
+   *   3. 若不够，要把总上下文提到 N × 12K 需要多少显存、这台机器装不装得下。
+   * 默认 parallel=1 时 slots 为 null，三端行为与从前完全一致。
+   */
+  const slots = (() => {
+    const n = Math.max(1, Math.floor(Number(opts.parallel) || 1))
+    if (n <= 1) return null
+    // 槽位切的是「建议档」，也就是用户真正会拿去启动的那个 -c。
+    // 没有 sweet（一档都装不下）就无从谈起，直接不产出结论。
+    if (!sweet) return null
+    const minPer = TUNING.minSlotContext
+    const perSlot = sweet.ctx / n
+    const ok = perSlot >= minPer
+    // 想每槽都够 12K，总上下文至少要 N × 12K；算一下那档要多少显存。
+    // 拿不到 KV（元数据缺层数/head）时 wantNeed 为 null，只能给方向、不能给数字。
+    const wantCtx = n * minPer
+    const wantKv = kvBytes(meta, wantCtx, opts.kvType ?? 'f16')
+    const wantNeed = wantKv === null ? null : weights + wantKv + overhead + extra
+    return {
+      n,
+      perSlot,
+      ok,
+      minPerSlot: minPer,
+      ctx: sweet.ctx,
+      // 语义提示：每槽实际窗口受「总上下文 ÷ 槽数」约束，不是各自独占
+      wantCtx,
+      wantNeed,
+      wantFits: wantNeed === null ? null : wantNeed <= limit,
+      // 反过来：按现有显存能撑住的最大槽数（每槽仍要 ≥12K）
+      maxSlots: Math.max(1, Math.floor(sweet.ctx / minPer))
+    }
+  })()
+
   return {
     gpu, onCpu: !gpu, weights, overhead, extra, freeVram, limit,
     limitBasis: ceiling.basis, reclaimable: ceiling.reclaimable,
-    rows, best, weightsFit, estimated, speed, moe
+    rows, best, sweet, sweetTight, weightsFit, estimated, speed, moe, slots,
+    // 检索模型未声明上下文上限：各档显存仍可信，但「建议开多大」不可信
+    ctxUnknown
   }
 }
 
@@ -460,6 +568,27 @@ export function assess(meta, hw, opts = {}) {
 export function mergedHardware(hw) {
   const gpus = (hw?.gpus ?? []).filter((g) => g && (g.totalBytes ?? 0) > 0 && !g.unified && !g.shared)
   if (gpus.length < 2) return { hw, gpus: gpus.length, merged: false }
+
+  /**
+   * llama.cpp 一个进程只能用**同一个后端**的设备：NVIDIA(CUDA) 和
+   * AMD(ROCm / Vulkan) 混插时，既拼不出合法的 `-dev CUDA0,CUDA1`，也无法
+   * 真正按层切分。这种组合必须判成「不可合并」——
+   * 如果只把 devices 置空、却仍按合并容量给结论，上层会拿「两卡合计」当预算
+   * 算出单卡 `-ngl 999`，照抄反而必然 OOM，比不给结论更糟。
+   *
+   * 注意 cuda 和 rocm 虽都用 "CUDA0" 这种设备名（ROCm 走的是 hipify 后的
+   * CUDA 后端），但它们是**互斥的编译分支**，同一二进制不可能同时驱动两种卡，
+   * 所以算两个不同的族，不能合并。
+   */
+  const backends = new Set(gpus.map((g) => String(g.backend || '').toLowerCase()).filter(Boolean))
+  if (backends.size > 1) {
+    return { hw, gpus: gpus.length, merged: false, mixedBackend: true, devices: null, cards: gpus.map((g) => g.name) }
+  }
+  // 至少要有一个已知后端，否则拼不出设备名（保留单卡结论即可）
+  if (!backends.size) {
+    return { hw, gpus: gpus.length, merged: false, devices: null, cards: gpus.map((g) => g.name) }
+  }
+
   const totalBytes = gpus.reduce((s, g) => s + g.totalBytes, 0)
   const usedBytes = gpus.reduce((s, g) => s + (g.usedBytes ?? 0), 0)
   const knownBw = gpus.map((g) => g.bandwidthGBps).filter((b) => Number.isFinite(b) && b > 0)
@@ -483,6 +612,7 @@ export function mergedHardware(hw) {
   // 给「合并怎么启动」用的 device 名。llama.cpp 的编号按驱动枚举顺序，
   // 和 gpus 数组顺序不一定一致（--gpu 会把选中的卡换到第一位），
   // 所以优先用硬件层留下的 devIndex，再按它升序排。
+  // 走到这里说明所有卡已是同一后端族（混合厂商已在上面拦掉），prefixOf 一定命中。
   const prefixOf = { cuda: 'CUDA', rocm: 'CUDA', vulkan: 'Vulkan', metal: 'MTL' }
   const devices = gpus.every((g) => prefixOf[g.backend])
     ? gpus
@@ -552,6 +682,22 @@ export function verdictOf(meta, result) {
   // 与 render 里的 tooSmall 同一条门槛：小于 3B 只算「能跑」，不算 agent 可用
   const p = paramCountOf(meta.file, meta.paramCount)
   if (typeof p === 'number' && p < TUNING.minAgentParams) return 'runs-only'
+  /**
+   * 速度门槛：「agent-ready」意味着能交互式驱动 agent（读文件、连跑工具、
+   * 回读结果），不是「能吐出字」。CPU 上 3 tok/s 的 7B、或小显存卡上被 WDDM
+   * 换页拖到 4 tok/s 的模型，虽然装得下、模板也对，但一轮工具调用就要等几分钟，
+   * 实际用不起来。以前完全不看速度，这类模型被一律标 agent-ready，误导用户。
+   *
+   * 取建议档（sweet）上下文下的速度口径 atCtx，没有就退到峰值 onVram/onRam；
+   * 拿不到速度（带宽未知）时不否决 —— 不能因为「算不出」就判「不可用」。
+   */
+  const spd = result.speed
+  const usableTok = spd
+    ? (Number.isFinite(spd.atCtx) ? spd.atCtx
+      : Number.isFinite(spd.onVram) ? spd.onVram
+        : Number.isFinite(spd.onRam) ? spd.onRam : null)
+    : null
+  if (usableTok !== null && usableTok < TUNING.minAgentTokPerSec) return 'runs-only'
   if (tpl.level === 'strong' || tpl.level === 'partial') return 'agent-ready'
   return 'runs-only'
 }
@@ -628,6 +774,18 @@ export function headlineOf(meta, result) {
     }
   }
 
+  // 检索模型放在「装不下」之后、「无模板」之前：
+  // 装不下仍然是最重要的结论；但装得下时不能落到 notpl —— 那等于把检索模型
+  // 定性成「残缺的聊天模型」。它本来就不对话，模板不适用。
+  if (meta.modelKind === 'embedding' || meta.modelKind === 'reranker') {
+    return {
+      level: 'warn',
+      title: t(`hl.${meta.modelKind}.title`),
+      short: t(`hl.${meta.modelKind}.short`),
+      why: t(`hl.${meta.modelKind}.why`)
+    }
+  }
+
   if (!meta.chatTemplate) {
     return {
       level: 'warn', title: t('hl.notpl.title'), short: t('hl.notpl.short'),
@@ -656,23 +814,28 @@ export function headlineOf(meta, result) {
     }
   }
 
-  if (result.best.ctx < TUNING.minAgentContext) {
+  // 「能不能当 agent 用」是能力问题，按显存上限档 best 判断：贴边档虽不建议照抄启动，
+  // 但能力上确实开得到 8K；拿退档后的 sweet(4K) 去判会误报成「上下文太小」。
+  // 描述性文案才用 sweet，和报告下方的「建议上下文」行同一档，避免 8K/4K 自相矛盾。
+  const abilityCtx = result.best
+  if (!abilityCtx || abilityCtx.ctx < TUNING.minAgentContext) {
     return {
       level: 'warn', title: t('hl.shortctx.title'), short: t('hl.shortctx.short'),
-      why: t('hl.shortctx.why', { ctx: ctx(result.best.ctx) })
+      why: t('hl.shortctx.why', { ctx: abilityCtx ? ctx(abilityCtx.ctx) : '—' })
     }
   }
+  const sayCtx = ctx((result.sweet ?? result.best).ctx)
 
   if (tier === 2) {
     return {
       level: 'warn', title: t('hl.tight.title'), short: t('hl.tight.short'),
-      why: t('hl.tight.why', { ctx: ctx(result.best.ctx) })
+      why: t('hl.tight.why', { ctx: sayCtx })
     }
   }
 
   return {
     level: 'good', title: t('hl.good.title'), short: t('hl.good.short'),
-    why: t('hl.good.why', { ctx: ctx(result.best.ctx) })
+    why: t('hl.good.why', { ctx: sayCtx })
   }
 }
 
@@ -683,7 +846,8 @@ export function headlineOf(meta, result) {
  *   -ngl           尝试放 GPU 的层数。全放得下给 999，放不下按显存/权重比例给。
  *   --n-cpu-moe    仅 MoE 且需要 offload 时：把前 N 层的路由专家留在系统 RAM。
  *                  N 来自 assess 里按显存缺口估的 offloadLayers。
- *   -c             建议上下文（= result.best.ctx，即体检算出的最大可开档）。
+ *   -c             建议上下文（= result.sweet.ctx，体验推荐档；显存上限档是 result.best.ctx，
+ *                  贴边时两者不同 —— 启动用 sweet，别拿 best 去顶上限）。
  *   -ctk / -ctv    KV 精度：k8v16 口径下 Turing 卡只能用 -ctk q8_0（见 assumptions）。
  *
  * @returns {Array<{flag:string, whyKey:string, args?:object}>}
@@ -706,13 +870,34 @@ export function launchArgsOf(meta, result, opts = {}) {
   // 注意力/KV 仍该全上显存。以前两个一起给（-ngl 21 + --n-cpu-moe 15），
   // 等于又砍掉 11 层注意力，显存闲着、速度白掉一截。
   let ngl = 999
-  if (!result.weightsFit && !moe?.canOffload && result.weights > 0 && result.limit > 0) {
-    ngl = Math.max(0, Math.min(999, Math.floor(result.limit / result.weights * layers)))
+  if (!result.weightsFit && !moe?.canOffload && result.weights > 0 && result.limit > 0 && layers > 0) {
+    /**
+     * 预算里先扣掉运行时开销、视觉额外占用、以及最小上下文的 KV，剩下的才是
+     * 「能放权重」的显存。以前只按 limit / weights 算 —— 8 GB 卡（预算 7.0 GB）
+     * 配 10 GB 权重会给 -ngl 30，而 30/40 层的权重刚好吃掉 7.5 GB，再加上
+     * 800 MiB 开销和 KV cache，照抄启动直接 OOM。
+     *
+     * KV 取最小档（4K）而不是建议档：这一步只在「权重都放不下」时才走，
+     * 没有建议档可用，用最小档是唯一能保证「至少这档能起来」的保守口径。
+     * 返回 0 表示连一层都放不下，让用户老老实实走 CPU，而不是给个会崩的数。
+     */
+    const kvMin = result.rows?.find((row) => row.kv !== null)?.kv ?? 0
+    const avail = Math.max(0, result.limit - result.overhead - (result.extra ?? 0) - kvMin)
+    ngl = Math.max(0, Math.min(999, Math.floor(avail / result.weights * layers)))
   }
   out.push({
     flag: `-ngl ${ngl}`,
     whyKey: moe?.canOffload && ngl >= layers ? 'la.nglMoe' : (ngl >= layers && layers > 0 ? 'la.nglAll' : 'la.nglPartial')
   })
+
+  // 检索模型必须显式 --embedding，否则 llama.cpp 按生成模型跑，拿不到向量。
+  // pooling_type 未声明（-1 / 缺失）时不给 --pooling，让 llama.cpp 按架构自己选 ——
+  // 硬塞一个 mean/cls 反而可能改变模型设计者定的池化语义。
+  if (meta.modelKind === 'embedding' || meta.modelKind === 'reranker') {
+    out.push({ flag: '--embedding', whyKey: 'la.embedding' })
+    const poolingFlag = { 0: 'none', 1: 'mean', 2: 'cls', 3: 'last', 4: 'rank' }[meta.poolingType]
+    if (poolingFlag) out.push({ flag: `--pooling ${poolingFlag}`, whyKey: 'la.pooling', args: { type: poolingFlag } })
+  }
 
   // MoE offload：显存放不下但合计够时，把专家挪到 RAM
   if (moe?.canOffload && moe.offloadLayers > 0) {
@@ -723,9 +908,12 @@ export function launchArgsOf(meta, result, opts = {}) {
     })
   }
 
-  // 建议上下文。MoE offload 场景 best 可能为 null（全权重进显存一档都放不下），
+  // 建议上下文取体验推荐档 sweet，不是显存上限档 best：贴边的最大档照抄去启动，
+  // WDDM 换页会让实测速度断崖（3050 上 9B Q4：理论 24、实测 13）。
+  // MoE offload 场景 sweet 可能为 null（全权重进显存一档都放不下），
   // 但专家挪到 RAM 后 KV 仍在显存、能跑，此时给 4K 保守起步，而不是干脆不给。
-  const ctxVal = result.best?.ctx ?? (moe?.canOffload ? 4096 : null)
+  // ctxUnknown（检索模型没声明原生上下文）时不给 -c：给 32K 是编数字，让 llama.cpp 用模型默认值。
+  const ctxVal = result.ctxUnknown ? null : (result.sweet?.ctx ?? (moe?.canOffload ? 4096 : null))
   if (ctxVal) {
     out.push({
       flag: `-c ${ctxVal}`,
@@ -734,9 +922,40 @@ export function launchArgsOf(meta, result, opts = {}) {
     })
   }
 
-  // KV 精度：报告按 k8v16 混合口径算时，给出对应的实际旗标（Turing 卡 -ctv 依赖 flash attn）
-  if (opts.kvType === 'k8v16') {
-    out.push({ flag: '-ctk q8_0', whyKey: 'la.ctk' })
+  /**
+   * KV 精度：报告按哪个档算，启动就必须用同一档。
+   *
+   * 以前只有 k8v16 出旗标 —— 用户传 `--kv q8_0` 时报告按 1.0625 B/元素推荐了上下文，
+   * 启动参数却一个 KV 旗标都没有，照抄启动后实际仍是 f16（2 B/元素），
+   * 显存直接翻倍，推荐档加载就 OOM。「算省了但没让它省」是这类工具最伤公信力的不一致。
+   *
+   * 三档的差别在于 V 要不要一起量化：
+   *   - k8v16：只量化 K，V 保持 f16。不需要 flash attention，Turing 等老卡也能用。
+   *   - q8_0 / q4_0：K/V 同时量化才兑现报告里的每元素字节数。量化 V 依赖 flash attention，
+   *     所以把 -fa 一并给出；后端不支持时只能退回 --kv k8v16（报告里也写了这条）。
+   */
+  const kvFlags = {
+    k8v16: [['-ctk q8_0', 'la.ctk']],
+    q8_0: [['-ctk q8_0 -ctv q8_0', 'la.ctkBoth'], ['-fa', 'la.fa']],
+    q4_0: [['-ctk q4_0 -ctv q4_0', 'la.ctkBoth'], ['-fa', 'la.fa']]
+  }[opts.kvType]
+  if (kvFlags) for (const [flag, whyKey] of kvFlags) out.push({ flag, whyKey })
+
+  /**
+   * 并发槽位：只在 >1 槽时给 `-np`。
+   *
+   * 为什么不和 `-c` 写在一起：`-c` 是总上下文，`-np` 是把它切成几份，
+   * 两个数必须一起看才有意义。单槽时给 `-np 1` 是噪音（llama.cpp 默认就是 1）。
+   * 每槽不够 agent 用时，whyKey 换成告警版，让用户知道「照抄这条会截断」。
+   */
+  if (result.slots?.n > 1) {
+    out.push({
+      flag: `-np ${result.slots.n}`,
+      whyKey: result.slots.ok ? 'la.np' : 'la.npTight',
+      args: { n: result.slots.n, per: result.slots.perSlot >= 1024
+        ? `${Math.round(result.slots.perSlot / 1024)}K`
+        : String(Math.round(result.slots.perSlot)) }
+    })
   }
 
   return out

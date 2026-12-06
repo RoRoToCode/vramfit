@@ -104,6 +104,7 @@ Recursive scanning matches LM Studio's `models/<publisher>/<repo>/x.gguf` layout
 | `--vram 12` | pretend you have 12 GB (keeps GPU name and bandwidth) to price an upgrade |
 | `--gpu N` | evaluate the Nth GPU (default: the first); multi-GPU machines also get a combined estimate |
 | `--budget static\|auto` | budget basis: `static` (default, total VRAM×0.94, ignores current usage) / `auto` (current free VRAM) |
+| `--parallel N` | evaluate N concurrent slots (llama.cpp `-np`): `-c` is the *total* context, so each slot only gets `ctx/N`. Below 12K per slot it flags "too small for an agent" and gives the context you'd need |
 | `--mirror <url>` | default `hf-mirror.com`; `https://huggingface.co` goes direct |
 | `--lang zh\|en` | UI language, defaults to the system; `VRAMFIT_LANG` also works |
 | `--no-color` / `--ascii` | colour off / ASCII glyphs, for redirects and old terminals |
@@ -205,25 +206,14 @@ tok/s ≈ bandwidth(GB/s) × efficiency ÷ weight size(GB)
 
 Efficiency is not a constant: it's tabulated by **backend family × weight bit-width**. At 16-bit only bandwidth utilisation counts; at 4-bit a dequantisation penalty stacks on top, interpolated in between. Bit-width isn't looked up in a table — it's derived from real file size ÷ parameter count, so new quant formats work too.
 
-The historical calibration point is an RTX 2080 (448 GB/s) with a 9B Q4_K_M (5.78 GB): `448 × 0.7 ÷ 5.78 = 54.3`, measured 53.9. The problem with a single point is that 0.7 systematically over-predicts on high-bandwidth cards like the 4090 — across the same four models it ran about 18% high, and per-backend/per-width tabulation brings that to roughly 3%.
+The efficiency coefficients are rough, order-of-magnitude values fitted from public llama.cpp benchmarks; they are not benchmark results produced by this tool. Drivers, batch settings, KV precision, context length and llama.cpp builds all move real throughput, so treat `tok/s` as a planning guide rather than a promise. VRAM figures are static estimates in the same spirit: they tend to leave a little headroom, but actual allocation depends on the runtime, the driver and whatever else is using the GPU.
 
-The trade-off, stated plainly: on that same 2080 the estimate becomes `448 × 0.60 ÷ 5.78 = 46.5`, about 14% below the measurement. **One measured point cannot cover every card**, so we chose accuracy on newer cards and conservatism on older ones, and widened the band from ±15% to **±20%** (speed only; the VRAM predictions below are unaffected).
-
-All four tiers were actually loaded with llama.cpp on that machine:
-
-| Context | Predicted | Measured VRAM | Error | Measured speed |
-|---|---|---|---|---|
-| 8K | 5969 MiB | 5875 MiB | +1.6% | 52.7 tok/s |
-| 16K | 6226 MiB | 6119 MiB | +1.7% | 51.1 tok/s |
-| 32K | 6738 MiB | 6676 MiB | +0.9% | 53.9 tok/s |
-| 64K | 7762 MiB | 7737 MiB | +0.3% | 57.1 tok/s |
-
-VRAM predictions run slightly high (conservative), all within 2%. 64K is marked ✗ on purpose: it did load, but with 251 MiB left — one browser tab and you're OOM. It recommends what you can safely use, not the largest thing that barely fits.
+A context tier is marked ✗ when it leaves little headroom: it may load in principle, but nothing remains for the OS or a browser tab. The tool recommends what you can use comfortably, not the largest tier that barely fits.
 
 A few trade-offs:
 
 - **Weights don't fit** → it switches to RAM bandwidth (~60 GB/s), so you'll see `~6 tok/s`. That's what partial offload feels like.
-- **Under 2 GB of weights it only gives a ceiling**: a 0.6B Q4 computes to 371 on a 3050 but measures 70–120. Kernel launches, sampling and transfers dominate; the formula is meaningless there.
+- **Under 2 GB of weights it only gives a ceiling**: kernel launches, sampling and transfers dominate at that scale, so the formula stops being meaningful. Read the number as an upper bound, not a prediction.
 - **MoE reads low**: total size is used, but only some experts activate, so real speed is higher. The report says so.
 - **GPUs outside the built-in table get no speed number** rather than a guess.
 
@@ -236,8 +226,10 @@ In one line: **VRAM decides how many tokens of context fit, bandwidth decides ho
 | Field | Meaning |
 |---|---|
 | `verdict` | `agent-ready` / `runs-only` / `not-recommended` / `unknown` (incomplete metadata, not "won't run") |
-| `recommendedCtx` | largest tier that fits within the native context; `null` means none, `tiers[]` shows each boundary |
+| `recommendedCtx` | **suggested tier**: largest tier that fits *without* being near the ceiling (≤ ceiling × 85%); `null` means none. `maxCtx` is the largest tier that fits at all (near the ceiling — don't copy it verbatim); `sweetTight` means even the suggested tier is tight. See `tiers[]` for boundaries |
 | `budget.limitBytes` / `basis` | the ceiling and which rule produced it |
+| `modelKind` / `poolingType` / `ctxUnknown` | model purpose (`generative` / `embedding` / `reranker`); pooling enum 0..4; `ctxUnknown=true` means a retrieval model declared no context ceiling — `recommendedCtx` is `null` then, so do not use it to launch |
+| `slots` | present only with `--parallel N`, otherwise `null`. Contains `perSlot` (context per slot = `ctx/N`), `ok` (is each slot ≥ 12K), `maxSlots` (most slots this VRAM supports); VRAM usage does not grow with slot count |
 | `gpu` / `cpuOnly` | detected GPU, and whether it fell back to CPU |
 | `tools` | `strong/partial/weak/none`, a template string feature, not a measured capability |
 
@@ -278,7 +270,7 @@ All constants live in [`core/assumptions.mjs`](core/assumptions.mjs) — the rep
 | Weights | file bytes, shards scaled by count |
 | KV cache | `ctx × layers × n_kv_head × (k+v) × bytes per element`; f16=2 B, q8_0=1.0625 B, q4_0=0.5625 B |
 | Runtime overhead | fixed 800 MiB (CUDA context + compute buffers) |
-| Speed | `bandwidth × efficiency ÷ weightGB`; efficiency by backend and width, ±20% |
+| Speed | `bandwidth × efficiency ÷ weightGB`; efficiency by backend and width, a rough planning estimate |
 | Thresholds | need > ceiling×0.85 → "close"; < 3B → runs only; < 8K → too short; 1–2 bit → "avoid" (empirical) |
 
 Hybrid linear attention (Qwen3-Next et al), sliding-window attention (Gemma 3/4), MTP layers, sharding and the native context boundary are handled automatically, and the report distinguishes what was read from what was inferred. Per-GPU results lead; multi-GPU adds a combined check (layer split, VRAM pooled via `-sm layer`, no tensor parallelism).
@@ -289,18 +281,41 @@ Hybrid linear attention (Qwen3-Next et al), sliding-window attention (Gemma 3/4)
 
 So:
 
-- VRAM predictions were calibrated on real hardware (within 2%), but that was four tiers on one RTX 2080. Other platforms and architectures will drift.
-- Speed comes from bandwidth × tabulated efficiency, ±20%; small models and large MoE drift further.
+- VRAM figures are static estimates from GGUF metadata and a hardware table; real allocation varies with driver, runtime, KV precision and concurrent apps.
+- Speed is a rough estimate from bandwidth × tabulated efficiency; small models, large MoE and long contexts can drift further.
 - `agent-ready` only means "it fits and the template has a tools branch" — **not that the model reliably calls tools**. `unknown` means metadata was incomplete, **not that it won't run**.
 - Results are a reference, not a promise about performance, compatibility or what to buy. The real answer is loading the model once on your machine.
 
 **License-wise**: MIT, provided "as is", without warranty of any kind. If you buy hardware on its advice and the model still won't run, that's not on the authors (see [`LICENSE`](LICENSE)).
+
+## Contributing real measurements
+
+Every number above is a static estimate. To help calibrate it on real hardware, the CLI can build a structured record **locally** — it never uploads anything.
+
+```bash
+CLI record model.gguf --bench llama-bench.log --ctx 32768 --vram-peak nvidia-smi.log --consent
+CLI validate measurement-<uuid>.json
+CLI share measurement-<uuid>.json --format pr
+CLI aggregate data/raw
+```
+
+(Replace `CLI` with `node check.mjs`, or the installed `vramfit` command.)
+
+- `record` reuses the same prediction engine as the report, parses `llama-bench` JSON / table output or llama.cpp `eval time` lines, and reads peak VRAM from `nvidia-smi --query-compute-apps=used_memory -l 1` samples. Without a log, `--tok-per-s 53.9` fills the measured speed manually. OOM runs are kept but excluded from speed fitting.
+- `--consent` marks the record as voluntarily public. Without it the JSON stays local and `share` refuses it.
+- A record holds a model hash (file size + first/last 1 MiB), the basename, hardware specs, the prediction snapshot and measured numbers — **no paths, machine names, emails or tokens**. `validate` rejects anything that looks like PII, plus unknown fields.
+- `share` prints a PR body or one CSV row. **Whether and where to submit is entirely your decision** — the tool makes no network calls. A public PR does expose your GitHub identity; email is more private but is not end-to-end encrypted.
+- `aggregate` reads `data/raw/*.json`, keeps only consented, schema-valid records, separates OOM samples, and writes `data/calibration.json` (ratios by backend / width / context, sample counts, leave-one-GPU-out error) plus `data/coverage.md` showing which cells still need data.
+
+Estimates and measurements are stored separately: nothing is marked as verified until a record has been reviewed and merged. Full workflow and privacy rules: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## FAQ
 
 - **No discrete GPU?** Works, using 80% of RAM and memory bandwidth; the report says "CPU inference". Too slow for an agent, but fit and template conclusions still hold.
 - **AMD / Intel?** VRAM comes from the registry, so capacity is usable; llama.cpp goes through Vulkan/ROCm, so real free VRAM and speed differ, and the backend is labeled Vulkan.
 - **Why is the recommended context so much smaller than advertised?** KV cache grows with context: 64K on a 9B needs over 4 GB of KV alone, which an 8 GB card can't hold. "256K supported" usually assumes 24 GB+.
+- **Why is there no tok/s for embedding models?** They emit no tokens, so decode tok/s does not apply. The report only shows bandwidth (a weight-read ceiling); real throughput depends on batch size and text length. Launch flags gain `--embedding`, plus `--pooling` when the metadata declares it. When a retrieval model declares no `context_length`, no `-c` value is guessed (bge-m3 was once suggested 32K despite an 8K native limit) — check the model docs. Detection uses `pooling_type` / `attention.causal=false` / architecture name, **never** the absence of a chat template, which would misclassify base generation models.
+- **Why is "VRAM ceiling" sometimes one tier above "suggested"?** A tier above 85% occupancy technically fits, but WDDM paging can make real throughput collapse. `-c` and `recommendedCtx` use the largest non-tight tier; the ceiling is exposed in `maxCtx` for reference only — you can try it, but the tool doesn't advise copying it.
 - **Paste does nothing / dropped URL fails?** The old raw-mode bug is fixed (cooked mode keeps `ENABLE_QUICK_EDIT_MODE`). If it still fails, type `paste`; quote URLs with `&` or paste them into the window.
 - **"Not recognized as a link or file"?** Only `huggingface.co` / `hf-mirror.com` / `hf-mirror.net` are accepted. Zero-width characters, curly quotes and `&amp;` are cleaned; otherwise look for stray text or spaces in the link.
 - **"Network unreachable / no file size"?** Either it isn't a `.gguf` direct link (use a direct link or the model page), or the mirror is rate-limiting (wait 1–2 minutes; it retries and falls back).

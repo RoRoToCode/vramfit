@@ -36,6 +36,7 @@ import {
   GB, TUNING, ASSUMPTIONS, KV_BYTES_PER_ELEM, fmtSize, speedCapFor,
   vramCeiling, attentionInterval, kvLayers, fullLayerFraction, isHybridSwa, isMla, kvBytes,
   analyzeTemplate, assess, mergedHardware, attentionReport, verdictOf, headlineOf, launchArgsOf,
+  estimateFit, fitText,
   t, setLocale, getLocale, detectLocale, labelWidth, assumptionsList, localeOf
 } from './core/index.mjs'
 
@@ -67,7 +68,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // 版本号写死在这里，由 test.mjs 对着 package.json 校验 —— 单文件 bin 不去读包元数据，
 // 少一次文件系统访问，也避免 npx 缓存目录里包结构变了就崩。
-const VERSION = '1.0.5'
+const VERSION = '1.0.6'
 
 // ───────────────────────────── GGUF 解析 ─────────────────────────────
 
@@ -118,7 +119,9 @@ function bar(ratio, width = 24) {
 
 function render(meta, hw, result, opts = {}) {
   const L = []
-  const { gpu, weights, overhead, freeVram, limit, rows, best, weightsFit, moe } = result
+  const { gpu, weights, overhead, freeVram, limit, rows, best, sweet, sweetTight, weightsFit, moe, slots } = result
+  // 检索模型不逐个吐 token：速度段与「参数与假设」里的 decode 口径都要换成定性说明。
+  const isRetrieval = meta.modelKind === 'embedding' || meta.modelKind === 'reranker'
   /** 看图开销：主报告的档位不含它，只在预算区单列一行，并给出「带图时建议几 K」 */
   const vision = opts.extra?.bytes > 0 ? opts.extra : null
   const visionFit = opts.visionFit ?? null
@@ -200,10 +203,10 @@ function render(meta, hw, result, opts = {}) {
   // 单卡结论说「跑不动」时，多卡机器必须立刻告诉用户「合起来其实可以」，
   // 否则他会按第一行去换模型或换卡，而机器本来就够。
   if (mergedViable && !singleViable) {
-    L.push(`    ${paint(t('r.mergedHint', { n: mg.gpus, c: fmtCtx(mergedResult.best.ctx) }), 'cyan', 'bold')}`)
+    L.push(`    ${paint(t('r.mergedHint', { n: mg.gpus, c: fmtCtx(mergedResult.sweet?.ctx ?? mergedResult.best.ctx) }), 'cyan', 'bold')}`)
   } else if (mergedViable && result.moe?.canOffload) {
     // 专家放内存能跑，但合并后是全显存 —— 后者更快，值得在结论处就指出来
-    L.push(`    ${paint(t('r.mergedHintMoe', { n: mg.gpus, c: fmtCtx(mergedResult.best.ctx) }), 'cyan', 'bold')}`)
+    L.push(`    ${paint(t('r.mergedHintMoe', { n: mg.gpus, c: fmtCtx(mergedResult.sweet?.ctx ?? mergedResult.best.ctx) }), 'cyan', 'bold')}`)
   }
   L.push(`    ${paint(t('r.disclaimer'), 'dim')}`)
 
@@ -465,14 +468,52 @@ function render(meta, hw, result, opts = {}) {
         `${dpad(fmtGB(r.need), 10, 'right')}  ${paint(bar(ratio, 20), barPaint)} ${mark2}${tail}`)
     }
     L.push('')
-    if (best) {
-      L.push(row(t('t.bestCtx'), `${paint(fmtCtx(best.ctx), best.tight ? 'yellow' : 'cyan', 'bold')}` +
-        paint(t('t.bestCtxNote', { need: fmtGB(best.need), limit: fmtGB(limit) }), 'dim')))
-      // 表格里那一行有「△ 接近上限」，但结论行才是用户真正会照抄的数字。
-      // 99% 占用在 8 GB 卡上基本等于「启动就 OOM」，不能只在表格里标个小三角。
-      if (best.tight) L.push(sub(t('t.bestTight')))
-      if (meta.contextLength && best.ctx < meta.contextLength) {
+    // 检索模型没声明原生上下文时，best/sweet 只说明「显存能塞多大」，不是「该开多大」。
+    // 实测 bge-m3 因此被推荐 32K（原生只有 8K），照抄必错 —— 这里明说不猜。
+    if (result.ctxUnknown) {
+      L.push(row(t('t.bestCtx'), paint(t('t.ctxUnknown'), 'yellow', 'bold')))
+    } else if (sweet) {
+      // 建议档取 sweet（体验档），不是 best（显存上限档）：贴边的最大档照抄去启动
+      // 会因 WDDM 换页掉速。best 只作为「还能往上开」的参考另起一行说。
+      L.push(row(t('t.bestCtx'), `${paint(fmtCtx(sweet.ctx), sweetTight ? 'yellow' : 'cyan', 'bold')}` +
+        paint(t('t.bestCtxNote', { need: fmtGB(sweet.need), limit: fmtGB(limit) }), 'dim')))
+      // 全档贴边时 sweet = 最小可装档，此时必须明说「连这档都吃紧」，
+      // 否则用户以为退一档就万事大吉，实际这台机器该换更小的模型。
+      if (sweetTight) L.push(sub(t('t.bestTight')))
+      // 有非贴边档可选、且显存上限档比它更高时，把上限摆出来但不推荐——
+      // 用户知情后可以自己往上试，工具的「建议」保持保守。
+      if (best && best.ctx > sweet.ctx) {
+        L.push(sub(t('t.maxCtx', { c: fmtCtx(best.ctx), n: best.tight ? t('t.tightShort') : '' })))
+      }
+      if (meta.contextLength && best && best.ctx < meta.contextLength) {
         L.push(sub(t('t.canGoHigher', { n: fmtCtx(meta.contextLength) })))
+      }
+      /**
+       * 并发槽位：`-c` 是总上下文，`-np N` 只是切分，每槽拿 ctx/N。
+       * 用户最常见的误读是「我给 32K，开 4 槽就是 4×32K」—— 实际是 4×8K，
+       * 真跑 agent 时每个会话都会被截断。这里把每槽实得和补救方案直接写出来，
+       * 别让用户自己去算除法。
+       */
+      if (slots) {
+        const per = slots.perSlot >= 1024
+          ? `${Math.round(slots.perSlot / 1024)}K`
+          : String(Math.round(slots.perSlot))
+        const min = slots.minPerSlot >= 1024
+          ? `${Math.round(slots.minPerSlot / 1024)}K`
+          : String(slots.minPerSlot)
+        if (slots.ok) {
+          L.push(sub(t('t.slotsOk', { n: slots.n, per, min })))
+        } else {
+          L.push(`    ${paint(t('t.slotsTight', { n: slots.n, per, min }), 'yellow', 'bold')}`)
+          // 想每槽都够：总上下文要 N×min。装得下就给数，装不下也要说清差多少。
+          if (slots.wantNeed !== null) {
+            L.push(sub(t(slots.wantFits ? 't.slotsWantFit' : 't.slotsWantNoFit', {
+              min, c: fmtCtx(slots.wantCtx), need: fmtGB(slots.wantNeed), limit: fmtGB(limit)
+            })))
+          }
+          if (slots.maxSlots > 1) L.push(sub(t('t.slotsMax', { n: slots.maxSlots, min })))
+        }
+        L.push(note(t('t.slotsHint')))
       }
     } else if (rows.every((r) => r.beyondNative)) {
       L.push(`    ${paint(t('t.nativeShort'), 'yellow', 'bold')}`)
@@ -517,7 +558,12 @@ function render(meta, hw, result, opts = {}) {
     const cap = speedCapFor(speedBytes)
     section(t('s.speed'))
     const formula = () => note(t('v.formula', { bw: sp.bandwidth, gb: gb.toFixed(2), eff: sp.efficiency }))
-    if (sp.cpu) {
+    // 检索模型不逐个吐 token：给 140 tok/s 会让用户拿它跟生成模型比吞吐，是误导。
+    // 只保留带宽这个事实，明确说 decode 口径不适用。
+    if (isRetrieval) {
+      L.push(note(t('v.retrieval')))
+      if (sp.bandwidth) L.push(note(t('f.bw', { n: sp.bandwidth })))
+    } else if (sp.cpu) {
       // 没有可用显卡：只走内存，带宽就是系统内存带宽。同一套公式，慢一个量级
       L.push(row(t('v.cpu'), sp.onRam ? paint(t('v.about', { n: sp.onRam.toFixed(0) }), 'yellow', 'bold') : t('v.unknown')))
       if (sp.onRam) formula()
@@ -553,7 +599,8 @@ function render(meta, hw, result, opts = {}) {
         ? t('v.moe', { n: moe.experts })
         : t('v.moeUnknown')))
     }
-    L.push(note(t('v.bottleneck', { p: TUNING.speedErrorPct })))
+    // 「每吐一个 token 要读一遍权重」是 decode 口径，检索模型不吐 token，不能留这句。
+    if (!isRetrieval) L.push(note(t('v.bottleneck')))
   }
 
   // ── 合并评估：多卡机器额外给一份「按层切分、显存合计」的结论
@@ -564,10 +611,11 @@ function render(meta, hw, result, opts = {}) {
       paint(' ' + t('f.mergedCards', { n: mg.gpus }), 'dim')))
     // 合并后能开多大上下文 —— 这是用户真正想知道的「合起来值不值」
     if (mergedResult.estimated) {
-      const ok = mergedResult.weightsFit && mergedResult.best
-      const ctxText = ok ? fmtCtx(mergedResult.best.ctx) : ''
-      // 贴着上限（>85%）时别只写「装得下」：碎片、驱动保留量都可能让它加载失败
-      const tight = ok && mergedResult.best.need > mergedResult.limit * TUNING.tightRatio
+      const ok = mergedResult.weightsFit && mergedResult.sweet
+      const ctxText = ok ? fmtCtx(mergedResult.sweet.ctx) : ''
+      // 推荐档是否贴边由 assess 统一判定（全档贴边时 sweet 取最小档），
+      // 别在这里另算一遍 need/limit —— 两处各算各的正是过去口径分叉的来源。
+      const tight = ok && mergedResult.sweetTight
       L.push(row(t('f.mergedCtx'), ok
         ? paint(t(tight ? 'f.mergedCanTight' : 'f.mergedCan', { c: ctxText }), tight ? 'yellow' : 'green', 'bold')
         : paint(t('f.mergedCant'), 'red', 'bold')))
@@ -590,7 +638,7 @@ function render(meta, hw, result, opts = {}) {
     // 同一份报告里出现两条一模一样的命令行，用户会以为是两种方案。
     if (moe?.canOffload && mergedViable && mg.devices?.length && !preferMerged) {
       L.push(row(t('f.mergedLaunch'),
-        cyan(`-dev ${mg.devices.join(',')} -sm layer -ngl 999 -c ${mergedResult.best.ctx}`)))
+        cyan(`-dev ${mg.devices.join(',')} -sm layer -ngl 999 -c ${mergedResult.sweet?.ctx ?? mergedResult.best.ctx}`)))
       L.push(note(t('f.mergedFaster')))
     }
     L.push(note(t('f.mergedNote')))
@@ -630,7 +678,8 @@ function render(meta, hw, result, opts = {}) {
   // 这里必须打印「实际用到的那个效率」，不能再写死 0.7：
   // 分档后同一份报告可能按 0.60 算，页脚却印 0.7，用户一验算就发现对不上。
   const effShown = Number(result.speed?.efficiency ?? TUNING.memoryEfficiency)
-  L.push(drow(t('p.speed'), t('p.speedVal', { e: effShown.toFixed(2), p: TUNING.speedErrorPct })))
+  // 检索模型的 decode 效率系数没有意义，别在假设表里留「带宽×效率÷权重」误导。
+  L.push(drow(t('p.speed'), isRetrieval ? t('p.speedNa') : t('p.speedVal', { e: effShown.toFixed(2) })))
   L.push(drow(t('p.threshold'), t('p.thresholdVal', {
     r: TUNING.tightRatio, p: fmtNum(TUNING.minAgentParams), c: fmtCtx(TUNING.minAgentContext)
   })))
@@ -677,6 +726,7 @@ ${opt('--kv <type>', 'u.optKv')}
 ${opt('--vram 8', 'u.optVram')}
 ${opt('--gpu 1', 'u.optGpu')}
 ${opt('--budget static', 'u.optBudget')}
+${opt('--parallel <n>', 'u.optParallel')}
 ${opt('--mmproj <file>', 'u.optMmproj')}
 ${opt('--mirror <url>', 'u.optMirror')}
 ${opt('--lang zh|en', 'u.optLang')}
@@ -687,6 +737,7 @@ ${opt('-v, --version', 'u.optVersion')}
   ${d(t('u.eqForm'))}
   ${d(t('u.exitCode'))}
 
+  ${d(t('u.measureHint'))}${y('--help-measure')}
   ${d(t('u.linkHead'))}
 ${d(t('u.link1'))}
 ${d(t('u.link2'))}
@@ -1058,7 +1109,7 @@ async function findPair(file) {
 }
 
 /** 逐个文件出报告；返回每一项（含失败项），便于上层决定退出码 */
-async function runChecks(files, { jsonOut = false, kvType = 'f16', hw = makeHardware(), mmproj = null, budget = 'static' } = {}) {
+async function runChecks(files, { jsonOut = false, kvType = 'f16', hw = makeHardware(), mmproj = null, budget = 'static', parallel = 1 } = {}) {
   const results = []
   const extra = await visionExtra(mmproj, { jsonOut })
   for (const f of files) {
@@ -1083,16 +1134,16 @@ async function runChecks(files, { jsonOut = false, kvType = 'f16', hw = makeHard
        * 以前是把额外开销直接并进主报告 —— 结果是视觉模型一律被判「装不下任何档」，
        * 用户以为模型不行，其实只是少了「发图才付的这笔钱」这一层区分。
        */
-      const result = assess(meta, hw, { kvType, weightsBytes, budget })
+      const result = assess(meta, hw, { kvType, weightsBytes, budget, parallel })
       const visionFit = extra.bytes > 0
-        ? assess(meta, hw, { kvType, weightsBytes, extraBytes: extra.bytes, budget })
+        ? assess(meta, hw, { kvType, weightsBytes, extraBytes: extra.bytes, budget, parallel })
         : null
       // 多卡合并评估：与主报告同一套 assess()，只是硬件换成合并后的虚拟卡
       const mg = mergedHardware(hw)
       const combined = mg.merged
-        ? assess(meta, mg.hw, { kvType, weightsBytes, extraBytes: extra.bytes, budget })
+        ? assess(meta, mg.hw, { kvType, weightsBytes, extraBytes: extra.bytes, budget, parallel })
         : null
-      results.push({ meta, result, extra, visionFit, hw, mg, combined })
+      results.push({ meta, result, extra, visionFit, hw, mg, combined, kvType })
       if (!jsonOut) {
         const pair = meta.isVision || meta.isAssistant ? await findPair(meta.file) : null
         console.log(render(meta, hw, result, { kvType, extra, visionFit, budget, weightsBytes, pair }))
@@ -1206,7 +1257,9 @@ function toJson(results) {
         bandwidthUnknown: r.mg.bandwidthUnknown,
         limitBytes: r.combined?.limit ?? null,
         basis: r.combined?.limitBasis ?? null,
-        recommendedCtx: r.combined?.best?.ctx ?? null,
+        recommendedCtx: r.combined?.sweet?.ctx ?? null,
+        maxCtx: r.combined?.best && r.combined?.sweet && r.combined.best.ctx > r.combined.sweet.ctx
+          ? r.combined.best.ctx : null,
         verdict: r.combined ? verdictOf(meta, r.combined) : null,
         speed: r.combined?.speed?.onVram ?? null
       } : null,
@@ -1240,8 +1293,40 @@ function toJson(results) {
         tight: x.tight === true,
         beyondNative: x.beyondNative === true
       })),
-      recommendedCtx: isAttachment ? null : result.best?.ctx ?? null,
+      /**
+       * 建议上下文 = 体验推荐档 sweet，不是显存上限档 best。
+       * 贴边档照抄启动会因 WDDM 换页掉速；主程序据此定首档，并动态检查这档是否
+       * tight 来决定要不要禁止自动升档（tightAtStart），两条链保持一致。
+       */
+      // ctxUnknown：检索模型没声明原生上下文，sweet 只是「显存塞得下」而非「该开多大」，
+      // 给消费方 null 才是诚实的 —— 主程序会拿这个字段设首档，32K 照抄必错。
+      recommendedCtx: isAttachment || result.ctxUnknown ? null : result.sweet?.ctx ?? null,
+      /** 显存能装下的最大档：只作参考，不建议照抄启动。null 表示和 recommendedCtx 相同档 */
+      maxCtx: isAttachment || result.ctxUnknown ? null
+        : (result.best && result.sweet && result.best.ctx > result.sweet.ctx ? result.best.ctx : null),
+      /** 连推荐档都贴边（所有可装档都贴上限）：该换更小模型或更低的 KV 精度 */
+      sweetTight: isAttachment ? false : Boolean(result.sweetTight),
+      /**
+       * 并发槽位（--parallel N）。null 表示单槽（默认），消费方按老行为处理即可。
+       * 语义要点：ctx 是总上下文，perSlot = ctx / n；显存不因多槽而改变。
+       */
+      slots: result.slots ? {
+        n: result.slots.n,
+        ctx: result.slots.ctx,
+        perSlot: result.slots.perSlot,
+        ok: result.slots.ok,
+        minPerSlot: result.slots.minPerSlot,
+        wantCtx: result.slots.wantCtx,
+        wantNeedBytes: result.slots.wantNeed,
+        wantFits: result.slots.wantFits,
+        maxSlots: result.slots.maxSlots
+      } : null,
       estimated: result.estimated !== false,
+      // 检索模型：不套 decode tok/s 与 agent 模板口径；ctxUnknown=true 时别照抄 JSON 里的
+      // recommendedCtx（此时它为 null），让消费方按模型文档自己设 -c。
+      modelKind: meta.modelKind ?? 'generative',
+      poolingType: meta.poolingType ?? null,
+      ctxUnknown: isAttachment ? false : Boolean(result.ctxUnknown),
       bandwidth: result.speed?.bandwidth ?? null,
       // 速度口径见 speedBasis：零上下文、batch=1、权重驻留显存时的解码峰值。
       // 封顶按速度口径的权重（MoE = 激活权重），与命令行/网页封顶同一个数。
@@ -1255,7 +1340,7 @@ function toJson(results) {
       genTokPerSecAtCtx: isAttachment
         ? null
         : jsonSpeed(result.speed?.atCtx, result.speed?.basisBytes ?? totalBytes),
-      speedCtx: result.speed?.atCtxTokens ?? null,
+      speedCtx: result.ctxUnknown ? null : result.speed?.atCtxTokens ?? null,
       speedBasis: 'zero-context-decode-peak',
       /**
        * 速度效率来源：family 是被识别的后端族，efficiency 是「带宽利用率 × 反量化惩罚」；
@@ -1278,6 +1363,8 @@ function toJson(results) {
         speedBasisBytes: result.moe.activeBytes,
         corrected: result.moe.corrected,
         source: result.moe.source,
+        /** 速度口径：ffn-split = 只压缩 FFN；ratio = 全权重按专家比压缩（老口径） */
+        method: result.moe.method,
         /** 显存 + 系统 RAM 合计能否跑下（MoE 专家可 offload 到 RAM） */
         combinedFit: result.moe.combinedFit,
         canOffload: result.moe.canOffload,
@@ -1314,15 +1401,18 @@ const pasteHint = () => (process.platform === 'win32'
   ? t('i.pasteWin')
   : process.platform === 'darwin' ? t('i.pasteMac') : t('i.pasteLinux'))
 
-// 抬头做成函数：语言可能在运行中切换（交互模式里输入 lang），模板字符串会把它冻住
-const banner = () => {
+// 抬头做成函数：语言可能在运行中切换（交互模式里输入 lang），模板字符串会把它冻住。
+// hw 可选：交互入口一次性探测后传进来，在抬头里先给一段「硬件粗估」；
+// 没传（例如测试里直接调 banner()）就跳过，抬头仍是原来的样子。
+const banner = (hw = null) => {
   const rule = asciiOnly ? '='.repeat(55) : '═'.repeat(55)
   const c = (x) => paint(x, 'cyan')
+  const fitBlock = hw ? '\n' + fitText(hw).map((l) => `  ${paint(l, 'dim')}`).join('\n') + '\n' : ''
   return `
 ${paint('  ' + rule, 'dim')}
   ${paint('vramfit', 'bold', 'cyan')}   ${paint(t('i.mode'), 'dim')}
 ${paint('  ' + rule, 'dim')}
-
+${fitBlock}
   ${paint(t('i.pasteHead'), 'bold')}
 
   ${t('i.paste1', { gguf: c(t('i.ggufLink')) })}
@@ -1463,7 +1553,11 @@ async function interactive(opts = {}) {
     console.log(paint(`  ${t('i.langSet', { name: t('i.langName') })}`, 'dim'))
   }
 
-  console.log(banner())
+  // 抬头里的硬件粗估只探测一次：这段只看卡名 / 显存 / 带宽，不看已占用，
+  // 不会像每次体检那样因占用变化跳动。体检路径仍然每次重新探测。
+  let fitHw = null
+  try { fitHw = makeHardware(opts.manualVram ?? 0, gpuIndex) } catch { fitHw = null }
+  console.log(banner(fitHw))
 
   for (;;) {
     process.stdout.write(paint(`\n  ${t('x.prompt')}`, 'cyan', 'bold'))
@@ -1488,7 +1582,7 @@ async function interactive(opts = {}) {
     if (!s) continue
     if (/^(q|quit|exit|:q)$/i.test(s)) break
     if (/^(help|\?|h)$/i.test(s)) { usage(); continue }
-    if (/^(cls|clear)$/i.test(s)) { process.stdout.write('\x1b[2J\x1b[H'); console.log(banner()); continue }
+    if (/^(cls|clear)$/i.test(s)) { process.stdout.write('\x1b[2J\x1b[H'); console.log(banner(fitHw)); continue }
 
     // 语言：lang / lang en / lang=zh / -cn / 中文
     // 命令行那边 --lang 只认 zh*/en*（脚本拼错要当场报错，猜会把 bug 藏起来），
@@ -1560,8 +1654,20 @@ function argValue(argv, flag) {
   return v && !v.startsWith('--') ? v : undefined
 }
 
+/** 本地实测 / 贡献 / 校验 / 汇总子命令。它们各有自己的参数解析，不进主流程。 */
+const MEASURE_COMMANDS = new Set(['record', 'share', 'validate', 'aggregate', 'measure'])
+
 async function main() {
   const argv = normalizeArgv(process.argv.slice(2))
+
+  if (MEASURE_COMMANDS.has(argv[0])) {
+    const { runMeasure } = await import('./cli/measure.mjs')
+    const name = argv[0] === 'measure' ? (argv[1] ?? 'help') : argv[0]
+    const rest = argv[0] === 'measure' ? argv.slice(2) : argv.slice(1)
+    const code = await runMeasure(name, rest, { VERSION })
+    if (code) process.exitCode = code
+    return
+  }
 
   // 语言必须第一个确定：下面每一句提示（包括 --help 和参数报错）都要用它。
   // 优先级：--lang > VRAMFIT_LANG > 系统 locale > 兜底中文。
@@ -1579,6 +1685,11 @@ async function main() {
   if (wantLang !== undefined) argv.splice(argv.indexOf('--lang'), 2)
 
   if (argv.includes('--help') || argv.includes('-h')) { usage(); return }
+  if (argv.includes('--help-measure')) {
+    const { measureUsage } = await import('./cli/measure.mjs')
+    console.log(measureUsage())
+    return
+  }
   // --version 要能说清「这是谁的东西」：二次分发时用户查这一行就知道出自哪
   if (argv.includes('--version') || argv.includes('-v')) {
     console.log(`vramfit ${VERSION} · MIT · https://github.com/RoRoToCode/vramfit`)
@@ -1587,7 +1698,7 @@ async function main() {
   if (argv.includes('--about')) { about(); return }
 
   const jsonOut = argv.includes('--json')
-  const { kvType, manualVram, gpuIndex, repo, mirror, mmproj, budget, problems } = parseOptions(argv)
+  const { kvType, manualVram, gpuIndex, repo, mirror, mmproj, budget, parallel, problems } = parseOptions(argv)
   if (problems.length) {
     for (const p of problems) console.error(paint(`  ✗ ${p}`, 'red'))
     console.error(paint(`  ${t('x.helpHint')}`, 'dim'))
@@ -1639,7 +1750,7 @@ async function main() {
   }
   if (!files.length) return
 
-  const results = await runChecks(files, { jsonOut, kvType, hw, mmproj, budget })
+  const results = await runChecks(files, { jsonOut, kvType, hw, mmproj, budget, parallel })
   if (jsonOut) console.log(JSON.stringify(toJson(results), null, 2))
   // 有文件读不到时退非 0，JSON 模式才好在 CI 里用
   if (results.some((r) => r?.error)) process.exitCode = 1

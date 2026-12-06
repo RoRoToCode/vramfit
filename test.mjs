@@ -18,7 +18,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { mkdtemp, writeFile, rm, readFile, readdir } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, readFile, readdir } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -34,9 +34,15 @@ import {
   TUNING, ASSUMPTIONS, KV_BYTES_PER_ELEM, VALUE_FLAGS, setMirror, getMirror, DEFAULT_MIRROR, OFFICIAL,
   setLocale, getLocale, detectLocale, t, dictStats, bothLangs, labelWidth, assumptionsList, localeOf,
   speedCapFor, assumptionLines, mergedHardware, moeInfo, activeParamsFromName, launchArgsOf, isMla,
-  paramCountOf, verdictOf, decodeEfficiency, deviceFamilyOf
+  paramCountOf, verdictOf, decodeEfficiency, deviceFamilyOf,
+  estimateFit, fitView, fitText
 } from './core/index.mjs'
 import { appleWorkingSet, gpuBandwidth } from './cli/hardware.mjs'
+import { parseBench, parseVramPeak, median, mad, detectOom } from './cli/bench.mjs'
+import {
+  SCHEMA_VERSION, HASH_METHOD, privacyIssues, validateRecord, modelHash,
+  prText, csvLine, aggregateRecords, coverageMarkdown
+} from './cli/measure.mjs'
 
 
 // 断言比的是中文字符串，所以测试必须固定语言。
@@ -1085,17 +1091,20 @@ test('按建议上下文折减：峰值不含 KV 读取，折减值必须更低'
   const peak = r.speed.onVram
   assert.ok(r.speed.atCtx > 0 && r.speed.atCtx < peak,
     `折减值 ${r.speed.atCtx} 应落在 0 与峰值 ${peak} 之间`)
-  assert.equal(r.speed.atCtxTokens, r.best.ctx)
+  // 折减必须跟「建议档」同档，不是显存上限档：用户照抄的是 -c sweet 那条命令
+  assert.equal(r.speed.atCtxTokens, r.sweet.ctx)
   // 带宽与利用率不变时速度 ∝ 1/(权重 + KV)，直接核对公式
-  const expected = peak * r.weights / (r.weights + r.best.kv)
+  const expected = peak * r.weights / (r.weights + r.sweet.kv)
   assert.ok(Math.abs(r.speed.atCtx - expected) < 1e-9)
   // 上下文越长折减越多：手工把建议档的 KV 翻倍，速度必须下降
-  const longer = peak * r.weights / (r.weights + r.best.kv * 2)
+  const longer = peak * r.weights / (r.weights + r.sweet.kv * 2)
   assert.ok(longer < r.speed.atCtx)
 
   const row = toJson([{ meta: meta8b, result: r }])[0]
   assert.equal(row.speedBasis, 'zero-context-decode-peak')
-  assert.equal(row.speedCtx, r.best.ctx)
+  assert.equal(row.speedCtx, r.sweet.ctx)
+  assert.equal(row.recommendedCtx, r.sweet.ctx, 'JSON 建议档与折减档必须同一个')
+  assert.equal(row.maxCtx, r.best.ctx > r.sweet.ctx ? r.best.ctx : null, '上限档作为参考单独透出')
   assert.ok(row.genTokPerSecAtCtx > 0 && row.genTokPerSecAtCtx < row.genTokPerSec,
     `折减 ${row.genTokPerSecAtCtx} 应低于峰值 ${row.genTokPerSec}`)
   assert.match(row.disclaimer, /零上下文/, 'JSON 契约里要写明口径')
@@ -1832,4 +1841,720 @@ test('JSON：附件件不给参数与速度（77 MB 文件不能报 4B / 0.15 bp
   assert.equal(j.speedBitsPerWeight, null, '0.15 bpw 这种数不该出现在 JSON 里')
   assert.equal(j.speedFamily, null)
   assert.deepEqual(j.tiers, [])
+})
+
+// ── KV 精度：报告按哪档算，启动就必须给同一档
+//
+// 以前的 bug：只有 k8v16 出旗标。`--kv q8_0` 的报告按 1.0625 B/元素推荐了上下文，
+// 启动参数却一个 KV 旗标都没有，照抄启动后实际还是 f16（2 B/元素），显存翻倍。
+test('KV 精度：q8_0 / q4_0 必须给出 -ctk/-ctv，否则报告省的显存在启动时又还回去', () => {
+  const r = assess(meta8b, hw8b, {})
+  const flags = (kv) => launchArgsOf(meta8b, r, { kvType: kv }).map((a) => a.flag)
+
+  // f16 是默认档：没省显存就不该冒出旗标，否则用户会以为量化了
+  assert.ok(!flags('f16').some((f) => f.startsWith('-ctk')), 'f16 不该有 -ctk')
+  assert.ok(!flags(undefined).some((f) => f.startsWith('-ctk')), '不传 kvType 等同于 f16')
+
+  // k8v16 只量化 K：V 保持 f16，不依赖 flash attention（Turing 卡可用）
+  const k8 = flags('k8v16')
+  assert.ok(k8.includes('-ctk q8_0'), 'k8v16 要给 -ctk q8_0')
+  assert.ok(!k8.some((f) => f.includes('-ctv')), 'k8v16 的 V 保持 f16，不该给 -ctv')
+
+  // q8_0 / q4_0：K/V 同时量化才兑现每元素字节数，量化 V 依赖 -fa
+  for (const [kv, type] of [['q8_0', 'q8_0'], ['q4_0', 'q4_0']]) {
+    const f = flags(kv)
+    assert.ok(f.includes(`-ctk ${type} -ctv ${type}`), `${kv} 要给 K/V 同时量化，实际：${f.join(' ')}`)
+    assert.ok(f.includes('-fa'), `${kv} 量化了 V 就必须带 -fa`)
+  }
+})
+
+test('KV 精度：报告把旗标印出来，中英都行且不超 100 列', () => {
+  const r = assess(meta8b, hw8b, { kvType: 'q8_0' })
+  try {
+    for (const lang of ['zh', 'en']) {
+      setLocale(lang)
+      const out = render(meta8b, hw8b, r, { kvType: 'q8_0' })
+      assert.match(out, /-ctk q8_0 -ctv q8_0/, `${lang} 应打印 K/V 旗标`)
+      assert.match(out, /-fa\b/, `${lang} 应打印 -fa`)
+      for (const line of out.split('\n')) {
+        const w = [...line].reduce((n, ch) => n + (/[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/.test(ch) ? 2 : 1), 0)
+        assert.ok(w <= 100, `${lang} 有 ${w} 列的行：${line}`)
+      }
+    }
+  } finally {
+    setLocale('zh')
+  }
+})
+
+// ── MoE 速度口径：只压缩 FFN，不把 attention 也按专家比压掉
+test('MoE 速度：字段齐全时按 FFN / 非 FFN 拆分，没有再拿全权重乘专家比', () => {
+  const w = 16.04e9
+
+  // 夹具里没有 expert_feed_forward_length：必须原样退回老口径，行为不变
+  const bare = assess(metaBigMoe, hw8Ram32, { weightsBytes: w })
+  assert.equal(bare.moe.method, 'ratio', '缺字段时退回比例法')
+  assert.equal(bare.moe.activeBytes, w * (2 / 8), '老口径的激活权重不能变')
+
+  const rich = assess(
+    { ...metaBigMoe, expertFeedForwardLength: 14336 },
+    hw8Ram32, { weightsBytes: w }
+  )
+  assert.equal(rich.moe.method, 'ffn-split', '字段齐全时要走 FFN 拆分')
+
+  // 非 FFN（attention / embedding / norm / lm_head）每 token 都要读，不能一起压缩，
+  // 所以拆分后的激活权重必然大于「全权重 × 专家比」—— 这是数学上的必然，不是巧合。
+  assert.ok(rich.moe.activeBytes > bare.moe.activeBytes,
+    `拆分后应更保守：${rich.moe.activeBytes} 应大于 ${bare.moe.activeBytes}`)
+  assert.ok(rich.moe.activeBytes < w, '激活权重仍该小于全权重')
+
+  // 专家比例本身不变：ratio 只是「激活几个专家」，不能拿它替代 activeBytes
+  assert.equal(rich.moe.ratio, 0.25)
+})
+
+test('MoE 速度：字段对不上（FFN 算出来比文件还大）时退回比例法，不硬算', () => {
+  const w = 16.04e9
+  // expert_feed_forward_length 填一个荒谬的大值：FFN 会超过整个文件体积
+  const bad = assess(
+    { ...metaBigMoe, expertFeedForwardLength: 1e6 },
+    hw8Ram32, { weightsBytes: w }
+  )
+  assert.equal(bad.moe.method, 'ratio', '字段不可信时必须退回比例法')
+  assert.equal(bad.moe.activeBytes, w * (2 / 8))
+})
+
+// ───────────────────── 体验推荐档 sweet（贴边退档） ─────────────────────
+
+test('sweet：显存上限档贴边时退到最大的非贴边档，best 语义不变', () => {
+  const r = assess(meta8b, hw8b, {})
+  // best 仍是显存事实：装得下的最大档，且确实是贴边档
+  assert.equal(r.best.ctx, 8192)
+  assert.equal(r.best.tight, true, '这个夹具的上限档必须贴边，否则用例失去意义')
+  // sweet 退到非贴边档
+  assert.equal(r.sweet.ctx, 4096)
+  assert.equal(r.sweet.tight, false)
+  assert.equal(r.sweetTight, false)
+  assert.ok(r.sweet.ctx < r.best.ctx)
+})
+
+test('sweet：全档贴边时退到最小可装档，并标记 sweetTight', () => {
+  // 把权重撑大，让最小档也贴边。用的是同一张卡，只是文件更大。
+  const heavy = { ...meta8b, file: 'Qwen3-11B-Q4_K_M.gguf', sizeBytes: 5.6 * GB, paramCount: 11e9 }
+  const r = assess(heavy, hw8b, {})
+  const fitting = r.rows.filter((x) => x.fits)
+  assert.ok(fitting.length > 0, '至少要有一档能装下才算贴边场景')
+  assert.ok(fitting.every((x) => x.tight), '所有可装档都必须贴边，否则用例失去意义')
+  assert.equal(r.sweet.ctx, fitting[0].ctx, '全档贴边时退到最小档')
+  assert.equal(r.sweetTight, true)
+})
+
+test('sweet：三端一致 —— JSON 建议档、启动参数 -c、速度折减档同一个', () => {
+  const r = assess(meta8b, hw8b, {})
+  const row = toJson([{ meta: meta8b, result: r }])[0]
+  assert.equal(row.recommendedCtx, r.sweet.ctx)
+  assert.equal(row.maxCtx, r.best.ctx, '上限档作为参考透出')
+  assert.equal(row.sweetTight, r.sweetTight)
+  assert.equal(row.speedCtx, r.sweet.ctx, '折减值必须跟建议档同档')
+  const arg = row.launchArgs.find((a) => a.flag.startsWith('-c '))
+  assert.equal(arg.flag, `-c ${r.sweet.ctx}`, '照抄的启动参数不能顶到贴边档')
+  const text = render(meta8b, hw8b, r)
+  assert.ok(text.includes(String(r.sweet.ctx / 1024) + 'K'), '命令行建议行显示 sweet')
+  assert.ok(text.includes(String(r.best.ctx / 1024) + 'K'), '命令行同时给出上限参考')
+})
+
+test('sweet：所有档位都装不下时 sweet 为 null，与 best 一致', () => {
+  const huge = { ...meta8b, file: 'huge-70B-Q4.gguf', sizeBytes: 40 * GB, paramCount: 70e9 }
+  const r = assess(huge, hw8b, {})
+  assert.equal(r.best, null)
+  assert.equal(r.sweet, null)
+  assert.equal(r.sweetTight, false)
+})
+
+// ───────────────────── 并发槽位 --parallel（-c 是总量，-np 只切分） ─────────────────────
+
+test('slots：默认单槽不产出结论，行为与从前一致', () => {
+  const r = assess(meta8b, hw8b, {})
+  assert.equal(r.slots, null)
+  // 不传 parallel 和显式传 1 必须完全一样
+  const r1 = assess(meta8b, hw8b, { parallel: 1 })
+  assert.equal(r1.slots, null)
+  assert.equal(r1.sweet.ctx, r.sweet.ctx)
+})
+
+test('slots：每槽 = 总上下文 ÷ 槽数，显存占用不随槽数变化', () => {
+  const base = assess(meta8b, hw8b, {})
+  const r2 = assess(meta8b, hw8b, { parallel: 2 })
+  const r4 = assess(meta8b, hw8b, { parallel: 4 })
+  assert.equal(r2.slots.n, 2)
+  assert.equal(r2.slots.ctx, base.sweet.ctx, '切的是建议档')
+  assert.equal(r2.slots.perSlot, base.sweet.ctx / 2)
+  assert.equal(r4.slots.perSlot, base.sweet.ctx / 4)
+  // 关键：KV / need / 速度一个字都不能变 —— 多槽不增加显存
+  assert.equal(r4.sweet.ctx, base.sweet.ctx)
+  assert.equal(r4.sweet.need, base.sweet.need)
+  assert.equal(r4.limit, base.limit)
+  assert.equal(r4.speed.onVram, base.speed.onVram)
+})
+
+test('slots：每槽低于 12K 判不够 agent 用，并给出补救上下文', () => {
+  // 8G 卡上建议档只有 4K，开 2 槽每槽 2K，必然不够
+  const r = assess(meta8b, hw8b, { parallel: 2 })
+  assert.equal(r.slots.ok, false)
+  assert.equal(r.slots.perSlot, r.sweet.ctx / 2)
+  assert.ok(r.slots.perSlot < r.slots.minPerSlot)
+  // 门槛必须是 12K，和主程序 MIN_AGENT_SLOT_TOKENS 对齐
+  assert.equal(r.slots.minPerSlot, 12 * 1024)
+  assert.equal(r.slots.wantCtx, 2 * 12 * 1024)
+  assert.equal(r.slots.maxSlots, 1, '4K 连一槽 12K 都不够')
+})
+
+test('slots：每槽够用时判通过，并给出最多能开几槽', () => {
+  // 24G 卡 + 8B：建议档 40K，2 槽每槽 20K，够用
+  const big = { gpus: [{ name: 'RTX 4090', totalBytes: 24 * GB, usedBytes: 1 * GB, bandwidthGBps: 1008 }], ramBytes: 64 * GB, ramBandwidthGBps: 90, osPlatform: 'win32' }
+  const r = assess(meta8b, big, { parallel: 2 })
+  assert.equal(r.slots.ok, true)
+  assert.ok(r.slots.perSlot >= r.slots.minPerSlot)
+  assert.equal(r.slots.maxSlots, Math.max(1, Math.floor(r.sweet.ctx / (12 * 1024))))
+  // 4 槽就不够了，但把总上下文提到 4×12K 这台机器装得下
+  const r4 = assess(meta8b, big, { parallel: 4 })
+  assert.equal(r4.slots.ok, false)
+  assert.equal(r4.slots.wantFits, true)
+})
+
+test('slots：JSON 契约与启动参数 -np 三端一致', () => {
+  const big = { gpus: [{ name: 'RTX 4090', totalBytes: 24 * GB, usedBytes: 1 * GB, bandwidthGBps: 1008 }], ramBytes: 64 * GB, ramBandwidthGBps: 90, osPlatform: 'win32' }
+  const r = assess(meta8b, big, { parallel: 2 })
+  const row = toJson([{ meta: meta8b, result: r }])[0]
+  assert.equal(row.slots.n, 2)
+  assert.equal(row.slots.ctx, r.sweet.ctx)
+  assert.equal(row.slots.perSlot, r.sweet.ctx / 2)
+  assert.equal(row.slots.ok, true)
+  assert.equal(row.slots.minPerSlot, 12 * 1024)
+  const arg = row.launchArgs.find((a) => a.flag.startsWith('-np '))
+  assert.equal(arg.flag, '-np 2', '多槽必须出 -np')
+  // 默认单槽时不能出现 -np（llama.cpp 默认就是 1，写了是噪音）
+  const single = toJson([{ meta: meta8b, result: assess(meta8b, big, {}) }])[0]
+  assert.equal(single.slots, null)
+  assert.equal(single.launchArgs.find((a) => a.flag.startsWith('-np ')), undefined)
+})
+
+test('slots：--parallel 参数校验（非法值必须报错而非静默回落）', () => {
+  const bad = parseOptions(['--parallel', '0'])
+  assert.equal(bad.problems.length, 1)
+  assert.equal(bad.parallel, 1, '非法值不能改默认行为')
+
+  const notInt = parseOptions(['--parallel', '2.5'])
+  assert.equal(notInt.problems.length, 1)
+
+  const huge = parseOptions(['--parallel', '99'])
+  assert.equal(huge.problems.length, 1)
+
+  const missing = parseOptions(['--parallel'])
+  assert.equal(missing.problems.length, 1)
+
+  const ok = parseOptions(['--parallel', '4'])
+  assert.equal(ok.problems.length, 0)
+  assert.equal(ok.parallel, 4)
+})
+
+// ───────────────────── 检索模型识别（embedding / reranker） ─────────────────────
+
+const hwRetrieval = {
+  gpus: [{ name: 'RTX 3050', totalBytes: 8 * GB, usedBytes: 0.8 * GB, bandwidthGBps: 224, backend: 'cuda' }],
+  ramBytes: 16 * GB, ramBandwidthGBps: 60, osPlatform: 'win32'
+}
+const metaBgeMissingCtx = {
+  file: 'bge-m3.gguf', sizeBytes: 1.2e9, arch: 'bert', modelKind: 'embedding',
+  blockCount: 24, headCount: 16, headKv: 16, embdLength: 1024, paramCount: 568e6
+}
+
+test('检索模型：pooling_type 显式声明识别为 embedding，且枚举值可读', async () => {
+  const { file, dir } = await writeGguf([
+    ['general.architecture', 'bert'], ['general.name', 'bge-small'],
+    ['bert.pooling_type', 1], ['bert.block_count', 12],
+    ['bert.attention.head_count', 12], ['bert.embedding_length', 768],
+    ['bert.context_length', 512], ['general.parameter_count', 110e6]
+  ])
+  try {
+    const meta = await readGguf(file)
+    assert.equal(meta.modelKind, 'embedding')
+    assert.equal(meta.poolingType, 1, 'MEAN=1，映射启动参数要用')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('检索模型：pooling_type=4 判为 reranker', async () => {
+  const { file, dir } = await writeGguf([
+    ['general.architecture', 'bert'], ['general.name', 'bge-reranker-base'],
+    ['bert.pooling_type', 4], ['bert.block_count', 12],
+    ['bert.attention.head_count', 12], ['bert.embedding_length', 768]
+  ])
+  try {
+    const meta = await readGguf(file)
+    assert.equal(meta.modelKind, 'reranker')
+    assert.equal(meta.poolingType, 4)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('检索模型：非因果注意力（causal=0）是强信号，不需要 pooling_type', async () => {
+  const { file, dir } = await writeGguf([
+    ['general.architecture', 'modern-bert'], ['general.name', 'e5-small'],
+    ['modern-bert.attention.causal', 0], ['modern-bert.block_count', 12],
+    ['modern-bert.attention.head_count', 12], ['modern-bert.embedding_length', 384]
+  ])
+  try {
+    const meta = await readGguf(file)
+    assert.equal(meta.modelKind, 'embedding')
+    assert.equal(meta.poolingType, undefined, '未声明就是未声明，不能编一个')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('检索模型：老转换件两个键都不写，靠架构名白名单兜底', async () => {
+  const { file, dir } = await writeGguf([
+    ['general.architecture', 'nomic-bert'], ['general.name', 'nomic-embed-text'],
+    ['nomic-bert.block_count', 12], ['nomic-bert.attention.head_count', 12],
+    ['nomic-bert.embedding_length', 768]
+  ])
+  try {
+    const meta = await readGguf(file)
+    assert.equal(meta.modelKind, 'embedding')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('生成模型不误判：有 chat_template 但没有 pooling/causal 仍算 generative', async () => {
+  const { file, dir } = await writeGguf([
+    ['general.architecture', 'llama'], ['general.name', 'Qwen3-8B-Base'],
+    ['llama.block_count', 36], ['llama.attention.head_count', 32],
+    ['llama.embedding_length', 4096], ['llama.context_length', 40960],
+    ['tokenizer.chat_template', '{% if tools %}tool{% endif %}']
+  ])
+  try {
+    const meta = await readGguf(file)
+    assert.equal(meta.modelKind, 'generative', '没 chat_template 才是弱信号，有模板更不能误判')
+    assert.equal(meta.poolingType, undefined)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('检索模型未声明 context_length：不再推荐 32K，JSON/启动参数都不给具体值', () => {
+  const r = assess(metaBgeMissingCtx, hwRetrieval, {})
+  assert.equal(r.ctxUnknown, true)
+  const row = toJson([{ meta: metaBgeMissingCtx, result: r }])[0]
+  assert.equal(row.recommendedCtx, null, '旧行为会给 32768，照抄必错')
+  assert.equal(row.maxCtx, null)
+  assert.equal(row.speedCtx, null)
+  assert.equal(row.ctxUnknown, true)
+  assert.equal(row.modelKind, 'embedding')
+  assert.equal(row.launchArgs.find((a) => a.flag.startsWith('-c ')), undefined)
+  const text = render(metaBgeMissingCtx, hwRetrieval, r)
+  assert.match(text, /未声明上下文上限/)
+  assert.match(text, /没有 decode tok\/s 口径/, '不能给用户一个误导性的 140 tok/s')
+  assert.doesNotMatch(text, /约 140 tok\/s/)
+})
+
+test('检索模型：headline 定性为嵌入模型，不再说「没有 chat_template，不会对话」', () => {
+  const r = assess(metaBgeMissingCtx, hwRetrieval, {})
+  const hd = headlineOf(metaBgeMissingCtx, r)
+  assert.match(hd.title, /嵌入模型/)
+  assert.doesNotMatch(hd.why, /模板/)
+})
+
+test('检索模型：--embedding 必给，--pooling 只在元数据声明时给', () => {
+  const withPool = { ...metaBgeMissingCtx, poolingType: 2, contextLength: 8192 }
+  const args = launchArgsOf(withPool, assess(withPool, hwRetrieval, {}), {})
+  assert.ok(args.some((a) => a.flag === '--embedding'), '不给 --embedding 就取不到向量')
+  assert.ok(args.some((a) => a.flag === '--pooling cls'), 'CLS=2 必须映射对')
+  const arg = args.find((a) => a.flag === '--pooling cls')
+  assert.equal(arg.whyKey, 'la.pooling')
+
+  // pooling 未声明（-1 / 缺失）时不硬塞 mean/cls，让 llama.cpp 按架构自己选
+  const noPool = { ...metaBgeMissingCtx, contextLength: 8192 }
+  const args2 = launchArgsOf(noPool, assess(noPool, hwRetrieval, {}), {})
+  assert.ok(args2.some((a) => a.flag === '--embedding'))
+  assert.equal(args2.find((a) => a.flag.startsWith('--pooling')), undefined)
+})
+
+test('检索模型：写全 context_length 时照常给建议档，只是仍不套 decode 口径', () => {
+  const meta = { ...metaBgeMissingCtx, contextLength: 8192, poolingType: 1 }
+  const r = assess(meta, hwRetrieval, {})
+  assert.equal(r.ctxUnknown, false)
+  assert.equal(r.sweet.ctx, 8192)
+  const row = toJson([{ meta, result: r }])[0]
+  assert.equal(row.recommendedCtx, 8192)
+  assert.equal(row.maxCtx, null, 'best 与 sweet 同档时按契约给 null')
+  const args = launchArgsOf(meta, r, {})
+  assert.ok(args.some((a) => a.flag === '-c 8192'))
+  assert.ok(args.some((a) => a.flag === '--pooling mean'))
+})
+
+// ───────────────────── 审查复现用例（回归护栏） ─────────────────────
+
+test('中文 HF 文件名：不能被「截中文说明」的逻辑切成仓库', () => {
+  const url = 'https://hf-mirror.com/owner/repo/resolve/main/中文模型-Q4_K_M.gguf'
+  const r = parseHfInput(url)
+  assert.equal(r?.kind, 'file', '中文文件名应识别成文件直链')
+  assert.match(r.url, /中文模型-Q4_K_M\.gguf$/, '文件名要完整保留')
+  // 后面跟中文说明时仍能正确截断
+  assert.equal(parseHfInput(`${url} 这个模型行吗`)?.kind, 'file')
+  assert.equal(parseHfInput(`${url} 这个模型行吗`)?.url, url)
+})
+
+test('-ngl 必须扣掉 overhead 和 KV，照抄不能 OOM', () => {
+  // 8 GB 卡（静态预算 8×0.94=7.52 GB）、10 GB 权重、40 层
+  const meta = {
+    ...meta8b, file: 'big-Q4_K_M.gguf', sizeBytes: 10 * GB, paramCount: 8e9, blockCount: 40
+  }
+  const hw = { gpus: [{ name: 'T', totalBytes: 8 * GB, usedBytes: 0, bandwidthGBps: 448, backend: 'cuda' }], osPlatform: 'linux' }
+  const r = assess(meta, hw, { budget: 'static' })
+  assert.equal(r.weightsFit, false, '前提：权重放不下')
+  const flags = launchArgsOf(meta, r, {}).map((a) => a.flag)
+  const nglFlag = flags.find((f) => f.startsWith('-ngl '))
+  const ngl = Number(nglFlag.split(' ')[1])
+  const used = (ngl / 40) * r.weights + r.overhead
+  assert.ok(used <= r.limit, `-ngl ${ngl} 的权重+overhead=${used} 不能超过预算 ${r.limit}`)
+  // 老逻辑会给 30，新逻辑必须更保守
+  assert.ok(ngl < 30, `扣减 KV/overhead 后应小于 30，实际 ${ngl}`)
+})
+
+test('JSON 输出：launchArgs 必须带 KV 旗标（--kv 决定 -ctk/-ctv/-fa）', () => {
+  const meta = { ...meta8b }
+  const hw = { gpus: [{ name: 'T', totalBytes: 16 * GB, usedBytes: 0, bandwidthGBps: 448, backend: 'cuda' }], osPlatform: 'linux' }
+  const r = assess(meta, hw, { kvType: 'q8_0', budget: 'static' })
+  const row = toJson([{ meta, result: r, kvType: 'q8_0' }])[0]
+  const flags = (row.launchArgs ?? []).map((a) => a.flag)
+  assert.ok(flags.some((f) => f.includes('-ctk q8_0')), `q8_0 必须给 -ctk，实际：${flags.join(' | ')}`)
+  assert.ok(flags.some((f) => f.includes('-ctv q8_0')), 'q8_0 必须给 -ctv')
+  assert.ok(flags.includes('-fa'), '量化 V 依赖 flash attention，要给 -fa')
+  // k8v16 只量化 K
+  const r2 = assess(meta, hw, { kvType: 'k8v16', budget: 'static' })
+  const row2 = toJson([{ meta, result: r2, kvType: 'k8v16' }])[0]
+  const f2 = (row2.launchArgs ?? []).map((a) => a.flag)
+  assert.ok(f2.some((f) => f.includes('-ctk q8_0')), 'k8v16 要给 -ctk q8_0')
+  assert.ok(!f2.some((f) => f.includes('-ctv')), 'k8v16 不量化 V')
+})
+
+test('混合厂商多卡：NVIDIA + AMD 不能合并，绝不生成 -dev CUDA0,CUDA1', () => {
+  const a = { name: 'RTX 4090', totalBytes: 24 * GB, bandwidthGBps: 1000, backend: 'cuda', devIndex: 0 }
+  const b = { name: 'RX 7900', totalBytes: 24 * GB, bandwidthGBps: 900, backend: 'rocm', devIndex: 1 }
+  const m = mergedHardware({ gpus: [a, b], osPlatform: 'win32' })
+  assert.equal(m.merged, false, '混合厂商不能合并')
+  assert.equal(m.mixedBackend, true)
+  assert.equal(m.devices, null, '不能给出设备名')
+  // 同厂商（两张 CUDA）仍要能合并
+  const c = { ...b, name: 'RTX 4090B', backend: 'cuda', devIndex: 1 }
+  const ok = mergedHardware({ gpus: [a, c], osPlatform: 'win32' })
+  assert.equal(ok.merged, true)
+  assert.deepEqual(ok.devices, ['CUDA0', 'CUDA1'])
+})
+
+test('stripControl：必须剥掉 Unicode 双向控制符，防文件名视觉欺骗', () => {
+  const evil = '模型\u202Eexe.gguf'
+  const clean = stripControl(evil)
+  assert.ok(!/[\u202A-\u202E\u2066-\u2069]/.test(clean), '双向符要清干净')
+  assert.equal(clean, '模型exe.gguf')
+})
+
+test('agent-ready 速度门槛：CPU 上极慢的模型只算能跑，不算 agent 可用', () => {
+  // 大模型 + 低速内存带宽 → 算出来 tok/s 很低
+  const slowMeta = { ...meta8b, file: 'Big-70B-Q4_K_M.gguf', sizeBytes: 40 * GB, paramCount: 70e9 }
+  const cpuHw = { gpus: [], ramBytes: 64 * GB, ramBandwidthGBps: 20, osPlatform: 'linux' }
+  const r = assess(slowMeta, cpuHw, { budget: 'static' })
+  if (Number.isFinite(r.speed?.onRam) && r.speed.onRam < 10) {
+    assert.equal(verdictOf(slowMeta, r), 'runs-only', '慢速模型不能标 agent-ready')
+  }
+})
+
+// ───────────────────────── 实测记录与自愿贡献 ─────────────────────────
+
+test('llama-bench 文本：多轮 eval time 取中位数，并从括号里取工具报告的 tok/s', () => {
+  const log = [
+    'eval time = 4747.17 ms / 256 tokens ( 18.54 ms per token, 53.92 tokens per second)',
+    'eval time = 4800.00 ms / 256 tokens ( 18.75 ms per token, 53.33 tokens per second)',
+    'eval time = 4700.00 ms / 256 tokens ( 18.36 ms per token, 54.47 tokens per second)'
+  ].join('\n')
+  const r = parseBench(log)
+  assert.equal(r.tokPerSec, 53.92, '三次取中位数')
+  assert.equal(r.runs.length, 3)
+  assert.equal(r.oom, false)
+  assert.ok(Math.abs(r.madTokPerSec - 0.55) < 1e-9)
+})
+
+test('llama-bench JSON 与表格：字段缺失时用 n_gen/time 反算，表格只认 tg 行', () => {
+  const j = parseBench(JSON.stringify([
+    { n_gen: 256, time: 4747, n_gpu_layers: 99, n_prompt: 0, ubatch_size: 512 },
+    { n_gen: 256, time: 5000, n_gpu_layers: 99, n_prompt: 0, ubatch_size: 512 }
+  ]))
+  assert.ok(Math.abs(j.tokPerSec - 52.5644) < 0.01)
+  assert.deepEqual(j.sources, ['llama-bench-json'])
+  const tbl = parseBench('| model | test | t/s |\n| qwen | pp512 | 1234.00 ± 9 |\n| qwen | tg128 | 53.92 ± 2.10 |')
+  assert.equal(tbl.tokPerSec, 53.92, 'pp 行不能混进生成速度')
+})
+
+test('OOM 样本单独标记，显存峰值逐行只取「已用」那一列', () => {
+  assert.equal(detectOom('CUDA error: out of memory'), true)
+  assert.equal(parseBench('CUDA error: out of memory\nllama_context: failed to allocate').oom, true)
+  const peak = parseVramPeak('5875 MiB / 16384 MiB\n6119 MiB / 16384 MiB\n16384 MiB', { excludeMiB: 16384 })
+  assert.equal(peak.maxMiB, 6119, '总容量 16384 MiB 不能当峰值')
+  assert.equal(peak.peakBytes, 6119 * 1024 * 1024)
+  assert.equal(peak.samplesMiB, 2)
+})
+
+test('隐私扫描：路径、邮箱、token、IP、主机名全部拦截', () => {
+  const hits = privacyIssues({
+    a: 'C:\\Users\\lee\\models\\x.gguf',
+    b: '/home/zhang/model.gguf',
+    c: 'mail me at user@example.com',
+    d: 'hf_abcdefghijklmnopqrstuvwxyz',
+    e: 'ghp_abcdefghijklmnopqrstuvwxyz',
+    f: '192.168.1.10',
+    g: 'DESKTOP-ABC123'
+  })
+  const names = new Set(hits.map((h) => h.pattern))
+  for (const p of ['windows-path', 'unix-home', 'email', 'hf-token', 'gh-token', 'ipv4', 'hostname']) {
+    assert.ok(names.has(p), `漏了 ${p}`)
+  }
+})
+
+function mkRecord(over = {}) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    uuid: '11111111-2222-3333-4444-555555555555',
+    submittedAt: '2026-12-06T00:00:00.000Z',
+    vramfitVersion: '1.0.6',
+    calibrationVersion: 1,
+    hashMethod: HASH_METHOD,
+    consent: true,
+    source: 'cli-record',
+    environment: { os: 'win32', driver: '570.00', llamaCppCommit: null, backend: 'cuda' },
+    hardware: { gpu: { name: 'RTX 2080', totalBytes: 8 * GB, backend: 'cuda', bandwidthGBps: 448 }, gpus: [] },
+    model: { hash: 'abc123', file: 'Q4_K_M.gguf', params: 8e9, quant: 'Q4_K_M', bitsPerWeight: 4.5 },
+    prediction: { predTokPerSec: 50, speedFamily: 'cuda', tiers: [] },
+    measurement: { contextTokens: 32768, tokPerSec: 46, vramPeakBytes: 6500 * 1024 * 1024, kvType: 'f16', oom: false, runs: 3 },
+    notes: null,
+    ...over
+  }
+}
+
+test('schema 校验：缺同意 / PII / 异常速度都要挡住，OOM 样本允许但警告', () => {
+  const ok = validateRecord(mkRecord())
+  assert.deepEqual(ok.errors, [])
+  const noConsent = validateRecord(mkRecord({ consent: false }), { requireConsent: true })
+  assert.ok(noConsent.errors.some((e) => e.includes('consent')))
+  assert.equal(validateRecord(mkRecord({ consent: false })).ok, true, '本地保存允许没同意')
+  const pii = validateRecord(mkRecord({ notes: '模型在 C:\\Users\\lee\\models' }))
+  assert.ok(pii.errors.some((e) => e.includes('隐私命中')))
+  const badSpeed = validateRecord(mkRecord({ measurement: { ...mkRecord().measurement, tokPerSec: 5000 } }))
+  assert.ok(badSpeed.errors.some((e) => e.includes('tokPerSec')))
+  const oom = validateRecord(mkRecord({ measurement: { ...mkRecord().measurement, tokPerSec: null, oom: true } }))
+  assert.equal(oom.ok, true, 'OOM 对显存边界有价值，不能整个丢掉')
+  assert.deepEqual(oom.warnings, [], '没有 tokPerSec 就不该有兼容警告')
+})
+
+test('模型 hash：同文件稳定、头尾各取 1 MiB，不含路径信息', async () => {
+  const buf = gguf([kvString('general.architecture', 'llama'), kvNum('llama.block_count', 4)], 4096)
+  await withTempGguf(buf, async (file) => {
+    const a = await modelHash(file)
+    const b = await modelHash(file)
+    assert.equal(a, b)
+    assert.match(a, /^[0-9a-f]{16}$/)
+    assert.ok(!a.includes('\\'), 'hash 不能带路径')
+  })
+})
+
+test('汇总：分层统计 + 留出整张卡验证 + 覆盖率看板', () => {
+  const a1 = mkRecord({ uuid: 'a1', measurement: { ...mkRecord().measurement, tokPerSec: 50 } })
+  const a2 = mkRecord({ uuid: 'a2', measurement: { ...mkRecord().measurement, tokPerSec: 52 } })
+  const b1 = mkRecord({
+    uuid: 'b1',
+    hardware: { ...mkRecord().hardware, gpu: { ...mkRecord().hardware.gpu, name: 'RTX 4090' } },
+    measurement: { ...mkRecord().measurement, tokPerSec: 45 }
+  })
+  const oom = mkRecord({
+    uuid: 'oom',
+    measurement: { ...mkRecord().measurement, tokPerSec: null, oom: true }
+  })
+  const cal = aggregateRecords([a1, a2, b1, oom])
+  assert.equal(cal.sources, 4)
+  assert.equal(cal.used, 3)
+  assert.equal(cal.oomSamples, 1)
+  assert.equal(cal.deviceCount, 2)
+  assert.equal(cal.groups[0].n, 3)
+  assert.equal(cal.holdout.devices, 2)
+  assert.ok(cal.holdout.p90AbsErrorPct > 0)
+  const cov = coverageMarkdown(cal)
+  assert.match(cov, /实测覆盖率/)
+  assert.match(cov, /cuda\/4bit/)
+  assert.match(cov, /32K/)
+})
+
+test('share：无 consent 拒绝，PR 文案与 CSV 行都不含路径', () => {
+  const rec = mkRecord()
+  const pr = prText(rec)
+  const csv = csvLine(rec)
+  assert.match(pr, /自愿公开贡献/)
+  assert.match(pr, /RTX 2080/)
+  assert.ok(!/[A-Za-z]:\\|\/home\//.test(pr))
+  assert.ok(!/[A-Za-z]:\\|\/home\//.test(csv))
+  assert.equal(csv.split(',').length, 15)
+})
+
+test('子命令端到端：record → validate → share，全部本地且无网络调用', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vramfit-measure-'))
+  const file = path.join(dir, 'Qwen3-8B-Q4_K_M.gguf')
+  const bench = path.join(dir, 'bench.log')
+  const vram = path.join(dir, 'vram.log')
+  const out = path.join(dir, 'measurement.json')
+  const noConsent = path.join(dir, 'no-consent.json')
+  try {
+    await writeFile(file, gguf([
+      kvString('general.architecture', 'llama'),
+      kvString('general.name', 'Tiny Test'),
+      kvNum('llama.block_count', 32),
+      kvNum('llama.attention.head_count', 32),
+      kvNum('llama.attention.head_count_kv', 8),
+      kvNum('llama.embedding_length', 4096),
+      kvNum('llama.attention.key_length', 128),
+      kvNum('llama.context_length', 131072)
+    ], 4096))
+    await writeFile(bench, 'eval time = 4747 ms / 256 tokens ( 18.54 ms per token, 53.92 tokens per second)\n')
+    await writeFile(vram, '5875 MiB / 16384 MiB\n6119 MiB / 16384 MiB\n')
+
+    const run = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' })
+    const p = run(['record', file, '--bench', bench, '--ctx', '8192', '--vram-peak', vram, '--consent', '--out', out])
+    assert.equal(p.status, 0, p.stderr)
+    const rec = JSON.parse(await readFile(out, 'utf8'))
+    assert.equal(rec.schemaVersion, 1)
+    assert.equal(rec.consent, true)
+    assert.equal(rec.vramfitVersion, VERSION)
+    assert.match(rec.model.hash, /^[0-9a-f]{16}$/)
+    assert.equal(rec.measurement.contextTokens, 8192)
+    assert.ok(rec.measurement.tokPerSec > 0)
+    assert.equal(rec.measurement.vramPeakBytes, 6119 * 1024 * 1024)
+    assert.ok(!JSON.stringify(rec).includes(dir), '记录里不能出现临时目录（真实路径）')
+
+    assert.equal(run(['validate', out]).status, 0)
+    const s = run(['share', out, '--format', 'csv'])
+    assert.equal(s.status, 0)
+    assert.match(s.stdout, /^uuid,vramfitVersion,backend/)
+
+    const nc = run(['record', file, '--tok-per-s', '50', '--ctx', '8192', '--out', noConsent])
+    assert.equal(nc.status, 0, nc.stderr)
+    const shareNc = run(['share', noConsent])
+    assert.equal(shareNc.status, 1, '没同意公开就不能生成贡献内容')
+    assert.match(shareNc.stderr, /consent/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('--help-measure：列出四条本地子命令，不进普通体检流程', () => {
+  const p = spawnSync(process.execPath, [CLI, '--help-measure'], { encoding: 'utf8' })
+  assert.equal(p.status, 0)
+  for (const cmd of ['record', 'share', 'validate', 'aggregate']) assert.match(p.stdout, new RegExp(cmd))
+  assert.match(p.stdout, /不联网|no network/)
+})
+
+test('aggregate 子命令：只收显式同意的记录，产出 calibration.json 与覆盖率看板', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vramfit-agg-'))
+  const raw = path.join(dir, 'raw')
+  const out = path.join(dir, 'calibration.json')
+  const cov = path.join(dir, 'coverage.md')
+  await mkdir(raw)
+  try {
+    const base = mkRecord()
+    await writeFile(path.join(raw, 'a.json'), JSON.stringify(base))
+    await writeFile(path.join(raw, 'b.json'), JSON.stringify(mkRecord({
+      uuid: 'b',
+      hardware: { ...base.hardware, gpu: { ...base.hardware.gpu, name: 'RTX 4090' } },
+      measurement: { ...base.measurement, tokPerSec: 44 }
+    })))
+    // 没同意公开的不能进汇总
+    await writeFile(path.join(raw, 'c.json'), JSON.stringify(mkRecord({ uuid: 'c', consent: false })))
+    const p = spawnSync(process.execPath, [CLI, 'aggregate', raw, '--out', out, '--coverage', cov], { encoding: 'utf8' })
+    assert.equal(p.status, 0, p.stderr)
+    const cal = JSON.parse(await readFile(out, 'utf8'))
+    assert.equal(cal.sources, 3, 'sources 记录收到的总数')
+    assert.equal(cal.used, 2, '未同意的记录不能进汇总')
+    assert.equal(cal.deviceCount, 2)
+    assert.equal(cal.groups[0].n, 2)
+    assert.match(await readFile(cov, 'utf8'), /实测覆盖率/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+// ─────────────── 启动阶段硬件粗估（core/recommend.mjs）───────────────
+
+test('硬件粗估：8GB 独显给出 Q4 量级区间，且保守向下取整', () => {
+  const hw = {
+    gpus: [{ name: 'RTX 2080', totalBytes: 8 * GB, bandwidthGBps: 448, backend: 'cuda' }],
+    ramBytes: 16 * GB, ramBandwidthGBps: 50, osPlatform: 'win32'
+  }
+  const r = estimateFit(hw)
+  assert.equal(r.device.cpuOnly, false)
+  assert.equal(r.binding, 'vram', '独显上显存先到顶，不是带宽')
+  assert.ok(r.band)
+  assert.ok(r.band.hiB >= 7 && r.band.hiB <= 12, `量级应在 7–12B，实际 ${r.band.hiB}`)
+  assert.ok(r.band.loB < r.band.hiB, '下限比上限低一档')
+  assert.equal(r.maxParamsB >= r.band.hiB, true, '档位不超过连续估算值（宁可说小）')
+})
+
+test('硬件粗估：CPU-only 先被带宽卡住，区间明显小于同容量独显', () => {
+  const cpu = { gpus: [], ramBytes: 25 * GB, ramBandwidthGBps: 51, osPlatform: 'win32', cpu: 'Xeon' }
+  const r = estimateFit(cpu)
+  assert.equal(r.device.cpuOnly, true)
+  assert.equal(r.binding, 'speed', '纯 CPU 上带宽先到顶')
+  assert.ok(r.band && r.band.hiB <= 7, `CPU 粗估不该给出大模型，实际 ${r.band?.hiB}`)
+})
+
+test('硬件粗估：拿不到带宽时不猜上限，不编造区间', () => {
+  const hw = { gpus: [{ name: '未知卡', totalBytes: 8 * GB, backend: 'cuda' }], ramBytes: 16 * GB, osPlatform: 'win32' }
+  const r = estimateFit(hw)
+  assert.equal(r.device.bandwidthGBps, null)
+  assert.equal(r.speedCapGB, null)
+  assert.equal(r.binding, 'vram', '带宽未知就退回显存线，不假装算过速度')
+  assert.ok(r.band, '显存线仍在，可以给区间')
+})
+
+test('硬件粗估：网页 buildHardware 的硬件对象也能算，口径与 CLI 一致', async () => {
+  const { buildHardware } = await import('./site/src/web/gpu.mjs')
+  const web = buildHardware({ name: 'RTX 2080', vram: 8, bw: 448, kind: 'discrete', vendor: 'nvidia' },
+    { vramGB: 8, ramGB: 16, usedGB: 0.8 })
+  const cli = {
+    gpus: [{ name: 'RTX 2080', totalBytes: 8 * GB, bandwidthGBps: 448, backend: 'cuda' }],
+    ramBytes: 16 * GB, ramBandwidthGBps: 60, osPlatform: 'win32'
+  }
+  assert.deepEqual(estimateFit(web).band, estimateFit(cli).band)
+})
+
+test('硬件粗估文案：全部是「估」的口吻，不承诺精度、不写实测', () => {
+  setLocale('zh')
+  const hw = {
+    gpus: [{ name: 'RTX 2080', totalBytes: 8 * GB, bandwidthGBps: 448, backend: 'cuda' }],
+    ramBytes: 16 * GB, ramBandwidthGBps: 50, osPlatform: 'win32'
+  }
+  const lines = fitText(hw)
+  assert.ok(lines.some((l) => /粗估|未读模型|未实测|大致/.test(l)), '要明说这是估算')
+  for (const l of lines) {
+    assert.doesNotMatch(l, /±\s?\d/, '不写误差百分比')
+    assert.doesNotMatch(l, /保证|一定|确定能|实测\s?\d/, '不承诺或伪装实测')
+  }
+  const v = fitView(hw)
+  assert.equal(v.head, t('fit.head'), 'CLI 与网页共用同一词条')
+  assert.ok(v.device && v.range && v.caveat)
+  setLocale('zh')
+})
+
+test('硬件粗估：fitView 的中英两版都不漏行', () => {
+  const hw = {
+    gpus: [{ name: 'RTX 2080', totalBytes: 8 * GB, bandwidthGBps: 448, backend: 'cuda' }],
+    ramBytes: 16 * GB, ramBandwidthGBps: 50, osPlatform: 'win32'
+  }
+  setLocale('zh')
+  const zh = fitText(hw).join(' ')
+  setLocale('en')
+  const en = fitText(hw).join(' ')
+  setLocale('zh')
+  for (const s of [zh, en]) {
+    assert.doesNotMatch(s, /⟪|⟫/, '不能有未翻译词条')
+    assert.match(s, /2080/)
+  }
+  assert.match(en, /no model read/)
 })

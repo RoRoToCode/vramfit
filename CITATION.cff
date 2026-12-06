@@ -16,8 +16,8 @@ authors:
 repository-code: "https://github.com/RoRoToCode/vramfit"
 url: "https://www.roroto.com/tools/vramfit/"
 license: MIT
-version: "1.0.5"
-date-released: "2026-11-10"
+version: "1.0.6"
+date-released: "2026-12-06"
 keywords:
   - gguf
   - vram

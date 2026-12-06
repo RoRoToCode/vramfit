@@ -311,6 +311,34 @@ export async function parseGguf(fh, size, label = '') {
   const ssmConvKernel = pick('ssm.conv_kernel')
   const hasLinearLayers = ssmStateSize !== undefined || ssmInnerSize !== undefined || ssmConvKernel !== undefined
 
+  /**
+   * 检索 / 嵌入模型识别。
+   *
+   * 判据只用「结构性」强信号，绝不能靠「没有 chat_template」—— base 版生成模型也没有，
+   * 那样会把 Llama base / Qwen base 全误判成 embedding 模型。
+   *
+   * 1. pooling_type：llama.cpp 的 llama_pooling_type 枚举，0..4 为显式声明；
+   *    -1 是 UNSPECIFIED（生成模型的默认值），不算信号。
+   * 2. attention.causal === false：非因果注意力，检索/重排模型的结构特征。
+   * 3. 架构名白名单：bert / nomic-bert / jina-bert-v2 / e5 / gte 这些老转换件
+   *    可能两个键都不写，只能靠 arch 兜底。
+   *
+   * pooling=4 (RANK) 或名字带 rerank / cross-encoder 的判成重排模型，其余算嵌入模型。
+   */
+  const poolingRaw = pick('pooling_type')
+  const poolingType = Number.isInteger(poolingRaw) && poolingRaw >= 0 && poolingRaw <= 4
+    ? poolingRaw
+    : undefined
+  const causalRaw = kv.get(`${arch}.attention.causal`)
+  const causalOff = causalRaw === false || causalRaw === 0
+  const knownNonGenerativeArch = /^(bert|nomic-bert|jina-bert-v2|modern-bert|roberta|albert|distilbert|gte|e5|snowflake-arctic-embed|embeddinggemma|bge)/i.test(arch)
+  const isRetrieval = poolingType !== undefined || causalOff || knownNonGenerativeArch
+  const modelKind = isRetrieval
+    ? (poolingType === 4 || /rerank|cross-encoder/i.test(`${arch} ${kv.get('general.name') ?? kv.get('general.basename') ?? ''}`)
+      ? 'reranker'
+      : 'embedding')
+    : 'generative'
+
   return {
     file: label,
     sizeBytes: size,
@@ -331,6 +359,10 @@ export async function parseGguf(fh, size, label = '') {
     // 附加件（不是独立模型）：视觉投影件 / 推测解码草稿
     isVision,
     isAssistant,
+    // 生成模型 / 嵌入模型 / 重排模型。检索类不套 decode tok/s 与 agent 模板口径。
+    modelKind,
+    // llama_pooling_type 枚举（0=none 1=mean 2=cls 3=last 4=rank）；undefined = 未声明
+    poolingType,
     embdLength: embd,
     contextLength: pick('context_length') ?? pick('context_length_train'),
     keyLength: pick('attention.key_length'),
@@ -363,6 +395,12 @@ export async function parseGguf(fh, size, label = '') {
     expertCount: pick('expert_count'),
     expertUsedCount: pick('expert_used_count'),
     feedForwardLength: pick('feed_forward_length'),
+    /**
+     * MoE 单个专家的 FFN 中间维度。与 feed_forward_length（共享/主干 FFN）是两回事：
+     * 拿共享 FFN 去乘专家数会把 FFN 算大好几倍，进而把「非 FFN 部分」压到负数。
+     * 缺这个字段就退回按专家比例压缩全权重（老口径），绝不拿相邻字段顶替。
+     */
+    expertFeedForwardLength: pick('expert_feed_forward_length'),
     fileType: typeof kv.get('general.file_type') === 'number' ? kv.get('general.file_type') : undefined
   }
 }

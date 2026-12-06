@@ -34,9 +34,19 @@ CLI --json path/to/models
 CLI unsloth/Qwen3-8B-GGUF
 CLI --json --gpu 1 --vram 8 path/to/model.gguf
 CLI --about
+CLI --help-measure
+CLI record model.gguf --bench llama-bench.log --ctx 32768 --vram-peak nvidia-smi.log --consent
+CLI validate measurement-<uuid>.json
+CLI share measurement-<uuid>.json --format pr
+CLI aggregate data/raw
 ```
 
-参数：`--json` 机器可读 ｜ `--gpu N` 第 N 块卡（默认第 1 块；多卡机器自动追加合并评估，不用手动指定）｜ `--vram GB` 手动给显存、跳过探测 ｜ `--repo owner/name` 列出全部量化并逐个远程体检 ｜ `--kv f16|q8_0|q4_0`（默认 f16，q8_0 约省一半）｜ `--mirror URL`（默认已是 hf-mirror.com，直连官方写 `--mirror https://huggingface.co`）｜ `--lang zh|en` ｜ `--about` / `--help`
+`record/share/validate/aggregate` 是本地实测记录链路：解析 llama-bench / llama.cpp 日志与
+nvidia-smi 采样，生成带 `schemaVersion` 的脱敏 JSON，校验后生成 PR 文案 / CSV，再汇总成
+`data/calibration.json` 与覆盖率看板。四条命令都不联网；`--consent` 才允许公开贡献，
+是否提交由用户本人决定。详见 `CLI --help-measure`。
+
+参数：`--json` 机器可读 ｜ `--gpu N` 第 N 块卡（默认第 1 块；多卡机器自动追加合并评估，不用手动指定）｜ `--vram GB` 手动给显存、跳过探测 ｜ `--repo owner/name` 列出全部量化并逐个远程体检 ｜ `--kv f16|q8_0|q4_0|k8v16`（默认 f16，q8_0 约省一半，k8v16 只压 K）｜ `--parallel N` 按 N 个并发槽评估（`-c` 切成 N 份，每槽 `ctx/N`，低于 12K 报「不够 agent」）｜ `--mirror URL`（默认已是 hf-mirror.com，直连官方写 `--mirror https://huggingface.co`）｜ `--lang zh|en` ｜ `--about` / `--help`
 
 目录递归最深 6 层、只收 `.gguf`。`--json` 是数组；单项含 `error` 只影响该文件，有 error 项退出码 1，否则 0。非 GGUF 报「不是 GGUF 文件（magic 不匹配）」。
 
@@ -46,14 +56,16 @@ CLI --about
 | --- | --- |
 | `kind` | `model` / `vision`（mmproj 投影件）/ `draft`（MTP 草稿件）。后两者不是能单独加载的模型 |
 | `verdict` | `agent-ready` / `runs-only` / `not-recommended` / `unknown`（元数据不全，≠ 跑不动）/ `vision-projector` / `draft-model` |
-| `recommendedCtx` | 装得下且 ≤ 原生上下文的最大档；`null` = 一档都不行。配 `tiers[]`（`ctx`/`needBytes`/`fits`）看边界 |
+| `recommendedCtx` | 体验推荐档：装得下、不贴上限（≤ 上限×85%）的最大档；`null` = 一档都不行。`maxCtx` = 显存上限档（贴边，别照抄启动），`sweetTight` = true 表示连推荐档都吃紧。配 `tiers[]`（`ctx`/`needBytes`/`fits`/`tight`）看边界 |
 | `budget.limitBytes` / `basis` | 显存上限及算法来源（Windows WDDM / Linux / macOS 规则不同） |
+| `modelKind` / `poolingType` / `ctxUnknown` | 模型用途（`generative`/`embedding`/`reranker`）；pooling 枚举 0..4；`ctxUnknown=true` 时 `recommendedCtx` 为 null，**不要拿它启动**，按模型文档设 `-c`。检索模型不套 decode tok/s 与 agent 模板口径 |
+| `slots` | 仅 `--parallel N` 时非 null：`perSlot`（每槽 = `ctx/N`）、`ok`（每槽是否 ≥12K）、`maxSlots`（最多几槽）。**显存不随槽数变化**，槽数只切分上下文 |
 | `gpu` / `cpuOnly` | 探到的显卡 / 是否退化为 CPU 推理 |
 | `gpus` / `combined` / `splitAcrossGpus` | 全部探到的卡 / 合并评估（显存池、`recommendedCtx`、速度按最弱卡）/ 启动旗标是否按多卡切分 |
-| `launchArgs` | llama.cpp 旗标建议（`-ngl`、`-c`、MoE 的 `--n-cpu-moe`、多卡的 `-dev` `-sm layer`） |
+| `launchArgs` | llama.cpp 旗标建议（`-ngl`、`-c`、MoE 的 `--n-cpu-moe`、多卡的 `-dev` `-sm layer`）。`-c` 取 `recommendedCtx`（非贴边档），不是 `maxCtx`；检索模型额外给 `--embedding`，声明了 pooling 再给 `--pooling {type}`，`ctxUnknown` 时不给 `-c` |
 | `tools` | `strong/partial/weak/none`，模板字符串特征，非实测能力 |
 | `genTokPerSec` / `genTokPerSecAtCtx` | 零上下文理论峰值 / 按建议上下文折减；均非实测，不含首字延迟与工具执行 |
-| `nativeContext` `params` `quant` `layers` `shard` `moe` | 模型侧信息。MoE 速度按激活参数算（不是全权重）；`moe.combinedFit` 表示权重进不了显存但「显存+内存」合计够 |
+| `nativeContext` `params` `quant` `layers` `shard` `moe` | 模型侧信息。MoE 速度按激活参数算（不是全权重）：`moe.method=ffn-split` 表示只压缩 FFN 专家、非 FFN 全额计入；`ratio` 是元数据缺字段时的粗估。`moe.combinedFit` 表示权重进不了显存但「显存+内存」合计够 |
 | `disclaimer` | 原文口径，汇报时一并带上 |
 
 ## 汇报

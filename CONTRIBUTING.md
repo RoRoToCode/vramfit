@@ -10,7 +10,7 @@ gguf-check/                ← 仓库根，也是 npm 包根
 ├── check.cmd                  Windows 双击启动
 ├── core/                      解析 + 推算（纯计算，无 IO，浏览器里也能跑）
 ├── net/                       HTTP Range 读取（Node / 浏览器共用）
-├── cli/                       本机硬件探测（nvidia-smi / rocm-smi / sysctl）
+├── cli/                       本机硬件探测（hardware.mjs）+ 实测记录（bench.mjs / measure.mjs）
 ├── test.mjs                   命令行侧用例
 ├── package.json
 ├── README.md / README.zh-CN.md   用户文档（GitHub 首页显示英文这份）
@@ -73,6 +73,35 @@ node serve.mjs          # http://localhost:8788
 2. **`site/` 必须是仓库根的直接子目录。** `build.mjs` 按 `../core` 找解析层，挪走就构建不了。
 3. **改判据就要同步改 `core/assumptions.mjs` 里的文字。** 那个文件是 `--about`、
    README 和网页共用的唯一来源，数字和说明对不上比数字错更麻烦。
+
+## 实测数据怎么收
+
+估算和实测分开存。CLI 的四个子命令**全部只读写本地文件，没有任何网络调用**：
+
+```bash
+node check.mjs record model.gguf --bench llama-bench.log --ctx 32768 \
+  --vram-peak nvidia-smi.log --llama-commit <sha> --driver <ver> --consent
+node check.mjs validate measurement-<uuid>.json
+node check.mjs share measurement-<uuid>.json --format pr --out pr.md
+node check.mjs aggregate data/raw
+```
+
+- `record` 复用 `check.mjs --json` 的预测快照，解析 `llama-bench -o json`、表格输出或
+  llama.cpp 的 `eval time` 行；`--vram-peak` 给 MiB 数字或 nvidia-smi 采样日志。
+  `--tok-per-s` 用于没有日志的手填场景。OOM 样本保留但不进速度拟合。
+- 记录带 `schemaVersion` / `vramfitVersion` / `calibrationVersion` / `llama.cpp commit`，
+  旧数据可复算。模型只留 hash（大小 + 头尾各 1 MiB）和 basename，**不存路径**。
+- 隐私由 `validate` 从源头把：路径、邮箱、`hf_` / `ghp_` token、IPv4、主机名命中即拒绝；
+  白名单之外的字段也拒绝。`--no-privacy` 只用于本地排查，不能用来过审。
+- `--consent` 是公开贡献的开关。没有它时记录只能本地保存，`share` 和 `aggregate` 都拒绝。
+- `share` 只生成文案，提交到哪里、是否提交由贡献者本人决定。公开 PR 会暴露 GitHub
+  身份和提交时间；邮件更私密但仍非端到端加密，邮件服务商可见。两条通道都要在说明里讲清楚。
+- `aggregate` 产出 `data/calibration.json` 和 `data/coverage.md`。汇总按
+  `后端 × 位宽 × 上下文档位` 分层，取比值中位数与 MAD，并用 **leave-one-GPU-out**
+  给出留出卡误差；`n < 3` 的组不得对外宣称精度。
+
+合并 PR 前维护者再跑一次 `node check.mjs validate data/raw`，确认没有隐私命中。
+只有审核通过的记录才进汇总；估算与实测始终分列，未经复核不标 ✓。
 
 ## 提交前
 

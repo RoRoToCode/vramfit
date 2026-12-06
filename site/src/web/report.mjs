@@ -8,7 +8,7 @@
 import {
   GB, FILE_TYPE, quantFromName, paramCountOf, shardInfo, totalWeightsBytes,
   analyzeTemplate, attentionReport, stripControl, baseName, fmtSize,
-  headlineOf, TUNING, assumptionsList, speedCapFor
+  headlineOf, TUNING, assumptionsList, speedCapFor, launchArgsOf
 } from '../core/index.mjs'
 // 界面壳子的词条表（表单、表头、状态提示）。报告正文里的结论仍由 core/i18n.mjs
 // 按 core 的 locale 生成，两边在 app.mjs 里同时设定，不会各说一种语言。
@@ -69,6 +69,8 @@ export function buildView(meta, result, ctx = {}) {
   // 附加件（mmproj / MTP 草稿）没有解码速度可谈：0.07 GB 的文件按带宽公式
   // 能算出 200 tok/s，那是纯噪声，用户会当真。
   const isAttachment = Boolean(meta.isVision || meta.isAssistant)
+  // 检索模型不逐个吐 token：decode tok/s 对它没有意义，界面换成定性说明。
+  const retrieval = meta.modelKind === 'embedding' || meta.modelKind === 'reranker'
   const tpl = analyzeTemplate(meta.chatTemplate)
   const bd = breakdown(result)
 
@@ -86,10 +88,17 @@ export function buildView(meta, result, ctx = {}) {
     native: meta.contextLength ?? null,
     shard: shard && shard.total > 1 ? `${shard.index}/${shard.total}` : null,
     verdict: headlineOf(meta, result),
-    bestCtx: result.best?.ctx ?? null,
-    bestCtxText: result.best ? fmtCtx(result.best.ctx) : '—',
-    speed: isAttachment ? null : sp,
-    speedOnCpu: isAttachment
+    // 建议档取体验推荐档 sweet；显存上限档 best 只作参考展示。
+    // ctxUnknown（检索模型未声明原生上下文）时 sweet 只是显存事实，不给建议值。
+    bestCtx: result.ctxUnknown ? null : (result.sweet?.ctx ?? null),
+    bestCtxText: result.ctxUnknown ? '—' : (result.sweet ? fmtCtx(result.sweet.ctx) : '—'),
+    ctxUnknown: Boolean(result.ctxUnknown),
+    retrieval,
+    maxCtx: !result.ctxUnknown && result.best && result.sweet && result.best.ctx > result.sweet.ctx ? result.best.ctx : null,
+    maxCtxText: !result.ctxUnknown && result.best && result.sweet && result.best.ctx > result.sweet.ctx ? fmtCtx(result.best.ctx) : null,
+    sweetTight: Boolean(result.sweetTight),
+    speed: isAttachment || retrieval ? null : sp,
+    speedOnCpu: isAttachment || retrieval
       ? null
       : Number.isFinite(result.speed?.onRam) && result.speed.onRam > 0
         ? Math.round(Math.min(result.speed.onRam, speedCapFor(speedBytes)))
@@ -119,7 +128,7 @@ export function buildView(meta, result, ctx = {}) {
       fits: r.fits,
       tight: r.tight,
       beyondNative: r.beyondNative,
-      best: result.best?.ctx === r.ctx
+      best: result.sweet?.ctx === r.ctx
     })),
     template: { level: tpl.level, notes: tpl.notes },
     // MLA：KV 压成潜向量，网页也用同一份 core 解析，字段直接可得
@@ -140,6 +149,54 @@ export function buildView(meta, result, ctx = {}) {
 }
 
 /**
+ * 把合并评估的 core 结果转成网页用的视图。
+ *
+ * 判据全部沿用 CLI（check.mjs 的 mg + mergedResult 那段）：装不装得下看
+ * weightsFit + best，贴没贴上限看 TUNING.tightRatio，速度按最弱卡。这里只把
+ * 数字打包，绝不在网页层另写一套门槛 —— 同一台机器网页和命令行必须给同一个结论。
+ *
+ * @param meta         GGUF 元数据
+ * @param mg           mergedHardware() 的返回值 { merged, hw, gpus, devices, ... }
+ * @param mergedResult assess(meta, mg.hw) 的结果，没合并时为 null
+ */
+export function buildMergedView(meta, mg, mergedResult) {
+  if (!mg?.merged || !mergedResult) return null
+  const poolBytes = mg.hw.gpus[0]?.totalBytes ?? 0
+  const speedBytes = mergedResult.speed?.basisBytes ?? totalWeightsBytes(meta)
+  const raw = mergedResult.speed?.onVram
+  const speed = Number.isFinite(raw) && raw > 0
+    ? Math.round(Math.min(raw, speedCapFor(speedBytes)))
+    : null
+  const ok = Boolean(mergedResult.estimated && mergedResult.weightsFit && mergedResult.sweet)
+  const ctx = ok ? mergedResult.sweet.ctx : null
+  // 贴边判定统一取 assess 的 sweetTight，别在这里另算 need/limit
+  const tight = ok && Boolean(mergedResult.sweetTight)
+
+  // 启动参数走 core 的 launchArgsOf，和命令行是同一份生成逻辑；
+  // 只有「合并后真能跑」才给，否则给一串必 OOM 的旗标是误导。
+  const launch = ok ? launchArgsOf(meta, mergedResult, {
+    kvType: mergedResult.kvType ?? 'f16',
+    merged: mg.devices?.length ? { devices: mg.devices } : null
+  }) : []
+
+  return {
+    pool: poolBytes,
+    poolText: fmtGB(poolBytes),
+    cards: mg.gpus,
+    cardNames: mg.cards ?? [],
+    devices: mg.devices ?? [],
+    ok,
+    ctx,
+    ctxText: ctx ? fmtCtx(ctx) : null,
+    tight,
+    speed,
+    bandwidthUnknown: Boolean(mg.bandwidthUnknown),
+    weakestName: mg.weakestName ?? null,
+    launch: launch.map((a) => ({ flag: a.flag, why: tx(a.whyKey, a.args ?? {}) }))
+  }
+}
+
+/**
  * 工具调用能力四档。core 的 level 是固定枚举（strong / partial / weak / none），
  * 直接拼 key；万一出现新档位，退回原始值，不要把 ⟪key⟫ 漏到页面上。
  */
@@ -153,9 +210,11 @@ export function renderView(v) {
   // CPU 推理时 onVram 是 null，只算过 onRam；以前这里只看 onVram，
   // 于是没插独显的机器上一律显示「带宽未知，不给估计」，而 CPU 速度其实算得出来。
   const noSpeed = tx('rp.speed.unknown')
-  const speedText = v.onCpu
-    ? (v.speedOnCpu ? tx('rp.speed.cpu', { n: v.speedOnCpu }) : noSpeed)
-    : v.speed ? tx('rp.speed.vram', { n: v.speed }) : noSpeed
+  const speedText = v.retrieval
+    ? tx('rp.speed.retrieval')
+    : v.onCpu
+      ? (v.speedOnCpu ? tx('rp.speed.cpu', { n: v.speedOnCpu }) : noSpeed)
+      : v.speed ? tx('rp.speed.vram', { n: v.speed }) : noSpeed
 
   const tierRows = v.tiers.map((t) => {
     const cls = t.beyondNative ? 'beyond' : t.fits ? (t.tight ? 'tight' : 'ok') : 'no'
@@ -249,8 +308,9 @@ export function renderView(v) {
         <p>${esc(v.verdict.why)}</p>
       </div>
       <div class="v-side">
-        <div class="v-num">${attached ? '—' : v.bestCtx ? esc(v.bestCtxText) : '—'}</div>
-        <div class="v-cap">${attached ? esc(tx('rp.attach.flag')) : tx('rp.cap.recommended')}</div>
+        <div class="v-num">${attached || v.ctxUnknown ? '—' : v.bestCtx ? esc(v.bestCtxText) : '—'}</div>
+        <div class="v-cap">${attached ? esc(tx('rp.attach.flag')) : v.ctxUnknown ? tx('rp.cap.unknown') : tx('rp.cap.recommended')}</div>
+        ${!attached && v.maxCtxText ? `<div class="v-cap">${esc(tx('rp.cap.max', { c: v.maxCtxText }))}</div>` : ''}
       </div>
     </header>
 
@@ -276,8 +336,55 @@ export function renderView(v) {
     </details>`}
 
     <footer class="disclaimer">
-      ${tx('rp.disclaimer', { err: TUNING.speedErrorPct })}
+      ${tx('rp.disclaimer')}
     </footer>
+  </article>`
+}
+
+/**
+ * 合并评估卡。放在主报告之后，用「单卡 / 合并」对照的方式呈现，
+ * 而不是替换主结论 —— 主卡够用时用户不需要多卡，只有单卡装不下时这段才关键。
+ */
+export function renderMerged(m) {
+  if (!m) return ''
+  const ctxValue = m.ok
+    ? esc(m.tight ? tx('rp.merged.ctxTight', { c: m.ctxText }) : m.ctxText)
+    : esc(tx('rp.merged.cant'))
+
+  const speedLine = m.bandwidthUnknown || !m.speed
+    ? `<p class="note">${tx('rp.merged.bwUnknown')}</p>`
+    : `<div class="kv-row"><span class="k">${tx('rp.merged.speed')}</span><span class="v">~${m.speed} tok/s</span></div>
+       <p class="note">${esc(tx('rp.merged.basis', { name: m.weakestName ?? '?' }))}</p>`
+
+  const launchBlock = m.launch.length
+    ? `<div class="merged-launch">
+        <h3>${tx('rp.merged.launch')}</h3>
+        ${m.launch.map((a) => `<div class="kv-row"><span class="v mono">${esc(a.flag)}</span><span class="src">${esc(a.why)}</span></div>`).join('')}
+      </div>`
+    : ''
+
+  return `<article class="card merged">
+    <header class="verdict" data-level="${m.ok ? 'good' : 'bad'}">
+      <div class="v-main">
+        <h2>${tx('rp.merged.title')}</h2>
+        <p>${esc(tx('rp.merged.note'))}</p>
+      </div>
+      <div class="v-side"><div class="v-num">${esc(m.ctxText ?? '—')}</div>
+        <div class="v-cap">${tx('rp.merged.ctx')}</div></div>
+    </header>
+    <div class="head">
+      <div class="h-meta">
+        <span class="chip">${esc(m.cardNames.join(' + '))}</span>
+        <span class="chip ghost">${esc(tx('rp.merged.pool'))} ${esc(m.poolText)}</span>
+      </div>
+    </div>
+    <div class="merged-body">
+      <div class="kv-row"><span class="k">${tx('rp.merged.pool')}</span><span class="v">${esc(m.poolText)} · ${esc(tx('rp.merged.cards', { n: m.cards }))}</span></div>
+      <div class="kv-row"><span class="k">${tx('rp.merged.ctx')}</span><span class="v">${ctxValue}</span></div>
+      ${speedLine}
+    </div>
+    ${launchBlock}
+    <footer class="disclaimer">${tx('rp.disclaimer')}</footer>
   </article>`
 }
 

@@ -89,15 +89,36 @@ export const TUNING = {
 
   /** 参数量低于这个门槛，只算「能跑」，不算 agent 可用 */
   minAgentParams: 3e9,
+  /**
+   * 速度低于这个值（建议档上下文下的 tok/s）只算「能跑」，不算 agent 可用。
+   *
+   * agent 是交互式的：读文件、连跑工具、回读结果，一轮往往几十到上百 token。
+   * 10 tok/s 以下时一次工具往返要等十几秒到几分钟，体验上「用不起来」——
+   * 装得下、模板对，也不该标 agent-ready。这是给 verdict 的速度否决线，
+   * 不改速度估算本身（那个仍有 ±误差，报告里另说）。
+   */
+  minAgentTokPerSec: 10,
   /** 上下文低于这个值，塞不下一个代码文件 */
   minAgentContext: 8192,
+  /**
+   * 多槽并发时，**每个槽**至少要有这么多上下文才够 agent 用。
+   *
+   * 必须和 RoRoToCode 主程序的 MIN_AGENT_SLOT_TOKENS 保持一致（12K）：
+   * 体检说「每槽够用」、主程序却因为不够而回退单槽，两套工具就会互相打脸。
+   * 注意它比 minAgentContext（8K）高 —— 8K 是「能对话」的下限，
+   * 12K 是「agent 跑一轮工具调用 + 回读结果」的下限，后者更严。
+   */
+  minSlotContext: 12 * 1024,
 
   /** 小模型速度封顶：每 token 的固定开销会压住公式值，2 GB 以下最多给 200，其余最多 400 */
   smallModelGB: 2,
   speedCap: 400,
   speedCapTiny: 200,
 
-  /** 速度估算的误差区间（百分比），只用于文案 */
+  /**
+   * 旧口径保留值：历史测试拿它当速度偏差的上界，也供老调用方读取。
+   * 不再把它写进给用户的文案——静态估算不该承诺一个精确的误差带。
+   */
   speedErrorPct: 20
 }
 
@@ -257,32 +278,41 @@ export const ASSUMPTIONS = [
     items: [
       { k: ['接近上限', 'Near ceiling'], v: ['需要量 > 上限 × 85%', 'need > ceiling × 85%'],
         note: ['仍算装得下，但再开大上下文就会失败', 'Still counts as fitting, but a larger context will fail'] },
+      { k: ['建议档', 'Suggested tier'], v: ['最大的非贴边档', 'largest tier below the ceiling threshold'],
+        note: ['建议上下文与 -c 启动参数取此档，不是显存能装下的最大档：贴边档在 WDDM 下会悄悄换页、实测速度断崖（3050 上 9B Q4 理论 24、实测 13）。所有可装档都贴边时退到最小档并明说吃紧',
+          'The suggested context and -c flag use this tier, not the largest that fits: near-ceiling tiers get silently paged under WDDM and measured speed collapses (9B Q4 on a 3050: 24 predicted vs 13 measured). When every fitting tier is near the ceiling, fall back to the smallest and say so'] },
       { k: ['参数量', 'Parameters'], v: ['< 3B 只算「能跑」', '< 3B counts as "runs only"'],
         note: ['这不是能力评测，只是拦住明显不可能的档位', 'Not a capability benchmark — just rules out obviously impossible tiers'] },
       { k: ['上下文', 'Context'], v: ['< 8K 判「太短」', '< 8K is "too short"'],
         note: ['塞不下一个像样的代码文件', 'Not enough for a reasonable source file'] },
       { k: ['量化质量', 'Quantization'], v: ['1–2 bit 判「别用」', '1–2 bit is "avoid"'],
-        note: ['经验分级，不是测出来的', 'An empirical tier, not a measurement'] }
+        note: ['经验分级，不是测出来的', 'An empirical tier, not a measurement'] },
+      { k: ['并发槽位', 'Concurrent slots'], v: ['-c 是总上下文，-np 只切分', '-c is total context; -np only splits it'],
+        note: ['显存占用不随槽数增加，变的是每槽窗口：ctx ÷ 槽数。每槽低于 12K 时判「不够 agent 用」，与 RoRoToCode 主程序 MIN_AGENT_SLOT_TOKENS 同一门槛',
+          'VRAM does not grow with slot count — only the per-slot window shrinks: ctx ÷ slots. Below 12K per slot it is reported as too small for an agent, matching MIN_AGENT_SLOT_TOKENS in the RoRoToCode host app'] },
+      { k: ['检索模型', 'Retrieval models'], v: ['pooling_type / causal=false / 架构名', 'pooling_type / causal=false / arch name'],
+        note: ['嵌入与重排模型不逐个吐 token：不套 decode tok/s，也不判 agent 模板；启动给 --embedding，未声明 context_length 时不猜 -c（实测 bge-m3 曾被推到 32K，原生只有 8K）。「没有 chat_template」不算判据，否则会误伤 base 版生成模型',
+          'Embedding and reranker models emit no tokens: no decode tok/s and no agent-template verdict. Launch gets --embedding, and when context_length is absent no -c value is guessed (bge-m3 was once suggested 32K despite an 8K native limit). A missing chat_template is not a signal — that would misclassify base generation models'] }
     ]
   },
   {
     group: ['生成速度（零上下文解码峰值）', 'Generation speed (zero-context decode peak)'],
     items: [
       { k: ['公式', 'Formula'], v: ['带宽 × 效率 ÷ 权重 GB', 'bandwidth × efficiency ÷ weight GB'],
-        note: ['瓶颈是带宽不是算力。效率按显卡后端和权重量化位宽分档：带宽利用率 × 4-bit 反量化惩罚，取自 llama.cpp 公开 pp/tg 基准；后端未知时退回 0.7（RTX 2080 + 9B 实测校准点）。这是零上下文、batch=1、权重驻留显存时的理论上限，不是实际能跑到的速度',
-          'Bandwidth-bound, not compute-bound. Efficiency is tabulated by backend and weight width: bandwidth utilisation × 4-bit dequantisation penalty, fitted to published llama.cpp pp/tg benchmarks; unknown backends fall back to 0.7 (calibrated on an RTX 2080 with 9B). This is a theoretical ceiling at zero context, batch=1, all weights resident — not a speed you should expect in practice'] },
+        note: ['瓶颈是带宽不是算力。效率按显卡后端和权重量化位宽分档：带宽利用率 × 4-bit 反量化惩罚，取自公开 llama.cpp 基准的粗略量级；后端未知时退回兜底系数。这是零上下文、batch=1、权重驻留显存时的理论上限，不是实际能跑到的速度',
+          'Bandwidth-bound, not compute-bound. Efficiency is tabulated by backend and weight width: bandwidth utilisation × 4-bit dequantisation penalty, a rough order of magnitude fitted to published llama.cpp benchmarks; unknown backends use a conservative fallback. This is a theoretical ceiling at zero context, batch=1, all weights resident — not a speed you should expect in practice'] },
       { k: ['不计上下文', 'Context excluded'], v: ['不计 KV cache 读取', 'KV cache reads excluded'],
         note: ['解码每步还要把整段 KV cache 读一遍，上下文越长越慢；另给「按建议上下文」的折减值，仍属静态推算',
           'Each decode step also reads the whole KV cache, so longer contexts are slower. A context-adjusted figure is reported separately; it is still a static estimate'] },
-      { k: ['误差', 'Error'], v: ['约 ±20%', 'about ±20%'],
-        note: ['受驱动、batch 设置、KV 精度影响；不含首字延迟、工具执行与排队，长上下文下会明显低于峰值。分档系数取自公开基准，本机 RTX 2080 + 9B Q4_K_M 的实测点（53.9）现落在 -14% 侧，故误差带放宽到 ±20%',
-          'Depends on driver, batch settings and KV precision; excludes time-to-first-token, tool runs and queueing. Long contexts land well below the peak. Family factors come from published benchmarks, and our own RTX 2080 + 9B Q4_K_M measurement (53.9) now lands 14% low, hence the ±20% band'] },
+      { k: ['精度口径', 'Accuracy'], v: ['粗略量级估算，非跑分', 'rough order-of-magnitude estimate, not a benchmark'],
+        note: ['受驱动、batch 设置、KV 精度影响；不含首字延迟、工具执行与排队，长上下文下会明显低于峰值。这里给的是规划参考，不是误差保证，请在自己机器上实际加载验证',
+          'Depends on driver, batch settings and KV precision; excludes time-to-first-token, tool runs and queueing. Long contexts land well below the peak. Treat this as a planning guide, not an accuracy guarantee — verify by loading the model on your own machine'] },
       { k: ['小模型', 'Small models'], v: ['< 2 GB 封顶 200，其余 400 tok/s', 'cap 200 under 2 GB, 400 otherwise'],
         note: ['每 token 的固定开销会压住公式值，公式对小模型失效；命令行与 JSON 都套用同一个封顶',
           'Per-token overhead dominates, so the formula stops holding. CLI and JSON apply the same cap'] },
       { k: ['MoE 模型', 'MoE models'], v: ['速度按激活专家数修正', 'speed adjusted by active experts'],
-        note: ['MoE 每 token 只读激活的专家，速度按「全权重×(激活数/专家数)」估算；显存仍按全权重（专家都得驻留）。共享层未剔除，故偏乐观',
-          'Each token reads only active experts: speed uses full weights × (active/experts); VRAM still counts all weights. Shared layers are not excluded, so this is optimistic'] }
+        note: ['MoE 每 token 只读激活的专家。元数据带 expert_feed_forward_length 时只压缩 FFN 专家、非 FFN 全额计入；字段缺失才退回「全权重 ×(激活数/专家数)」。显存仍按全权重（专家都得驻留）',
+          'Each token reads only active experts. With expert_feed_forward_length present, only FFN experts are scaled and non-FFN weights count in full; otherwise falls back to full weights × (active/experts). VRAM still counts all weights'] }
     ]
   },
   {

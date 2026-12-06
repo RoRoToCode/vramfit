@@ -32,6 +32,16 @@ jobs:
       - name: 参数说明能否打印
         run: node check.mjs --about
 
+      # 实测记录：有 data/raw 就校验 schema 与隐私；还没有贡献时跳过
+      - name: 实测记录校验
+        shell: bash
+        run: |
+          if [ -d data/raw ]; then
+            node check.mjs validate data/raw
+          else
+            echo "data/raw 不存在，跳过（还没有贡献记录）"
+          fi
+
       # 网页版在这个仓库里，坏了不能等到部署时才发现。
       # test 脚本自带构建：dist 过期 → 有一条用例会直接失败
       - name: 网页版构建 + 渲染
