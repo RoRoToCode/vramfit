@@ -24,7 +24,7 @@
     "net/",
     "cli/",
     "README.md",
-    "README.en.md",
+    "README.zh-CN.md",
     "LICENSE",
     "CITATION.cff"
   ],

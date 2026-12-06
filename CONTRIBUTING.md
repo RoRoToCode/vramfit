@@ -1,6 +1,6 @@
 # 怎么改这个项目
 
-维护者视角。只是装来用的话看 [README.md](README.md)。
+维护者视角。只是装来用的话看 [README.md](README.md)（英文）或 [README.zh-CN.md](README.zh-CN.md)（中文）。
 
 ## 目录
 
@@ -13,7 +13,7 @@ gguf-check/                ← 仓库根，也是 npm 包根
 ├── cli/                       本机硬件探测（nvidia-smi / rocm-smi / sysctl）
 ├── test.mjs                   命令行侧用例
 ├── package.json
-├── README.md / README.en.md   用户文档（GitHub 首页显示中文这份）
+├── README.md / README.zh-CN.md   用户文档（GitHub 首页显示英文这份）
 ├── CONTRIBUTING.md            本文件
 ├── CITATION.cff / LICENSE     MIT
 ├── .github/workflows/ci.yml   3 平台 × 3 个 Node 版本
